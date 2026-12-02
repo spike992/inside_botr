@@ -1,0 +1,6 @@
+discord.py>=2.3
+openai>=1.40
+feedparser
+requests
+yfinance
+python-dotenv
