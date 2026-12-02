@@ -256,7 +256,13 @@ async def poller():
         posts = await asyncio.to_thread(cycle)
     except Exception as e:
         print("cycle error:", e); return
-    channel = client.get_channel(CHANNEL_ID) or await client.fetch_channel(CHANNEL_ID)
+    if not posts:
+        return
+    try:
+        channel = client.get_channel(CHANNEL_ID) or await client.fetch_channel(CHANNEL_ID)
+    except Exception as e:
+        print(f"Cannot open channel {CHANNEL_ID}: {e} -> check DISCORD_CHANNEL_ID and channel permissions")
+        return
     for p in posts:
         try:
             if isinstance(p, discord.Embed):
