@@ -21,7 +21,8 @@ load_dotenv()
 
 # ---------------- config ----------------
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
-CHANNEL_ID = int(os.environ["DISCORD_CHANNEL_ID"])
+CHANNEL_ID = int(os.environ["DISCORD_CHANNEL_ID"])                     # bullish alerts + % follow-ups
+NEWS_CHANNEL_ID = int(os.getenv("DISCORD_NEWS_CHANNEL_ID") or CHANNEL_ID)  # all economy news with TL;DR
 GUILD_ID = os.getenv("DISCORD_GUILD_ID")          # optional: makes slash commands appear instantly
 SEC_UA = os.environ["SEC_USER_AGENT"]             # e.g. "Gasper Test gasper@example.com"
 MODEL = os.getenv("MODEL", "global.amazon.ergo-1.0")
@@ -47,8 +48,12 @@ SEC_HEADERS = {"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"}
 
 PROMPT = """You screen corporate news for short-term US stock price catalysts.
 Read the item and answer ONLY with JSON:
-{"ticker": "<US ticker or null>", "event": "<short label, e.g. acquisition target, earnings beat, FDA approval, contract win>",
+{"relevant": true | false, "tldr": "<1-2 plain sentences: what happened and why it matters>",
+ "ticker": "<US ticker or null>", "event": "<short label, e.g. acquisition target, earnings beat, FDA approval, contract win>",
  "direction": "up" | "down" | "neutral", "confidence": <0..1>, "reason": "<one sentence>"}
+relevant = economy/markets/business news an investor would care about (earnings, deals, guidance, contracts,
+regulatory decisions, layoffs, financing, macro data). Not relevant: awards, webinars, conference appearances,
+product marketing fluff, law-firm "investigation" ads.
 Rules: ticker must be the company whose stock would move (for M&A: the target usually moves up).
 Use null ticker if not a US-listed company. Be conservative; routine PR = neutral."""
 
@@ -160,25 +165,46 @@ def process(src, title, summary, link, hint):
         c = classify(text)
     except Exception as e:
         print("LLM error:", e); return None
-    if not c or c.get("direction") != "up" or not c.get("ticker"):
-        return None
-    tic = str(c["ticker"]).upper().replace(".", "-")
+    if not c:
+        return []
+    posts = []
+    tldr = (c.get("tldr") or "").strip()
+    direction = c.get("direction", "neutral")
+    tic = str(c.get("ticker") or "").upper().replace(".", "-") or None
     conf = float(c.get("confidence") or 0)
-    p0, b0 = price(tic), price(BENCH)
-    if p0 is None:
-        return None
-    notify = conf >= MIN_CONF
-    q("INSERT INTO alerts (ts,source,title,link,ticker,event,confidence,notified,p0,b0) VALUES (?,?,?,?,?,?,?,?,?,?)",
-      (time.time(), src, title, link, tic, c.get("event"), conf, int(notify), p0, b0), commit=True)
-    print(f"{'ALERT' if notify else 'track'} {tic} {conf:.2f} {title[:80]}")
-    if not notify:
-        return None
-    emb = discord.Embed(title=f"📈 {tic} — {c.get('event')}", url=link or None,
-                        description=f"**{title[:240]}**\n{c.get('reason', '')}", color=0x2ecc71)
-    emb.add_field(name="Confidence", value=f"{conf:.2f}")
-    emb.add_field(name="Price at alert", value=f"{p0:.2f}")
-    emb.set_footer(text=src)
-    return emb
+
+    # 1) bullish alert (tracked for %)
+    if direction == "up" and tic:
+        p0, b0 = price(tic), price(BENCH)
+        if p0 is None:
+            print(f"skip  {tic:<6} no price (yfinance) {title[:70]}")
+        else:
+            notify = conf >= MIN_CONF
+            q("INSERT INTO alerts (ts,source,title,link,ticker,event,confidence,notified,p0,b0) VALUES (?,?,?,?,?,?,?,?,?,?)",
+              (time.time(), src, title, link, tic, c.get("event"), conf, int(notify), p0, b0), commit=True)
+            print(f"{'ALERT' if notify else 'track'} {tic} {conf:.2f} {title[:80]}")
+            if notify:
+                emb = discord.Embed(title=f"📈 {tic} — {c.get('event')}", url=link or None,
+                                    description=f"**{title[:240]}**\n{tldr}\n*Why bullish:* {c.get('reason', '')}",
+                                    color=0x2ecc71)
+                emb.add_field(name="Confidence", value=f"{conf:.2f}")
+                emb.add_field(name="Price at alert", value=f"{p0:.2f}")
+                emb.set_footer(text=src)
+                posts.append((CHANNEL_ID, emb))
+                return posts              # posted as alert; don't duplicate it in the news feed
+
+    # 2) every other relevant economy item -> news feed with TL;DR
+    if c.get("relevant"):
+        icon, color = {"up": ("🟢", 0x2ecc71), "down": ("🔴", 0xe74c3c)}.get(direction, ("⚪", 0x95a5a6))
+        head = f"{icon} {tic + ' — ' if tic else ''}{c.get('event') or 'News'}"
+        emb = discord.Embed(title=head[:250], url=link or None,
+                            description=f"{tldr or title[:240]}", color=color)
+        emb.set_footer(text=f"{src} · {title[:150]}")
+        posts.append((NEWS_CHANNEL_ID, emb))
+        print(f"news  {tic or '-':<6} {direction:<7} {title[:80]}")
+    else:
+        print(f"skip  {tic or '-':<6} irrelevant {title[:80]}")
+    return posts
 
 def run_checks():
     msgs, now = [], time.time()
@@ -195,20 +221,21 @@ def run_checks():
             q("INSERT INTO checks VALUES (?,?,?,?,?,?)", (aid, mins, p, b, pct, excess), commit=True)
             if notified:
                 icon = "🟢" if pct > 0 else "🔴"
-                msgs.append(f"{icon} **{tic}** after {label}: **{pct:+.2f}%** (vs SPY {excess:+.2f}%)")
+                msgs.append((CHANNEL_ID, f"{icon} **{tic}** after {label}: **{pct:+.2f}%** (vs SPY {excess:+.2f}%)"))
     return msgs
 
 first_cycle = True
 def cycle():
     """Returns a list of things to post (embeds or strings)."""
     global first_cycle
-    out = []
+    out, n = [], 0
     for it in new_items():
         if first_cycle:
             continue                      # first pass after start: only mark existing items as seen
-        emb = process(*it)
-        if emb:
-            out.append(emb)
+        n += 1
+        out += process(*it) or []
+    if n:
+        print(f"-- checked {n} new item(s) with Ergo")
     first_cycle = False
     out += run_checks()
     return out
@@ -259,21 +286,15 @@ async def poller():
         posts = await asyncio.to_thread(cycle)
     except Exception as e:
         print("cycle error:", e); return
-    if not posts:
-        return
-    try:
-        channel = client.get_channel(CHANNEL_ID) or await client.fetch_channel(CHANNEL_ID)
-    except Exception as e:
-        print(f"Cannot open channel {CHANNEL_ID}: {e} -> check DISCORD_CHANNEL_ID and channel permissions")
-        return
-    for p in posts:
+    for ch_id, p in posts:
         try:
+            channel = client.get_channel(ch_id) or await client.fetch_channel(ch_id)
             if isinstance(p, discord.Embed):
                 await channel.send(embed=p)
             else:
                 await channel.send(p)
         except Exception as e:
-            print("discord send error:", e)
+            print(f"discord send error (channel {ch_id}): {e}")
 
 @client.event
 async def on_ready():
