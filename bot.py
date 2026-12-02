@@ -268,15 +268,22 @@ async def poller():
 
 @client.event
 async def on_ready():
-    if GUILD_ID:
-        g = discord.Object(id=int(GUILD_ID))
-        tree.copy_global_to(guild=g)
-        await tree.sync(guild=g)
-    else:
-        await tree.sync()
-    print(f"Logged in as {client.user}. Polling every {POLL_SEC}s.")
     if not poller.is_running():
-        poller.start()
+        poller.start()                    # start polling even if command sync fails
+    print(f"Logged in as {client.user}. Polling every {POLL_SEC}s.")
+    print("Bot is in servers:", [(g.name, g.id) for g in client.guilds])
+    try:
+        if GUILD_ID:
+            g = discord.Object(id=int(GUILD_ID))
+            tree.copy_global_to(guild=g)
+            await tree.sync(guild=g)
+        else:
+            await tree.sync()
+        print("Slash commands synced.")
+    except Exception as e:
+        print(f"Slash command sync FAILED: {e}\n"
+              "-> DISCORD_GUILD_ID must be one of the server IDs listed above, and the bot must be "
+              "invited with the 'applications.commands' scope.")
 
 if __name__ == "__main__":
     client.run(DISCORD_TOKEN)
