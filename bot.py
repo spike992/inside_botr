@@ -37,10 +37,12 @@ FEEDS = {
 }
 EDGAR_ITEMS = ("1.01", "2.01", "2.02", "7.01", "8.01")
 
+# Any OpenAI-compatible endpoint works (Bedrock by default, or e.g. OpenRouter)
 llm = OpenAI(
-    api_key=os.environ["AWS_BEARER_TOKEN_BEDROCK"],
-    base_url=os.getenv("BEDROCK_URL", "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"),
+    api_key=os.getenv("LLM_API_KEY") or os.environ["AWS_BEARER_TOKEN_BEDROCK"],
+    base_url=os.getenv("LLM_BASE_URL", "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"),
 )
+REASONING = os.getenv("REASONING_EFFORT", "low")   # set to "off" for models without reasoning
 SEC_HEADERS = {"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"}
 
 PROMPT = """You screen corporate news for short-term US stock price catalysts.
@@ -91,11 +93,12 @@ def price(sym):
         return None
 
 def classify(text):
+    kw = {} if REASONING == "off" else {"reasoning_effort": REASONING}
     r = llm.chat.completions.create(
         model=MODEL,
         messages=[{"role": "system", "content": PROMPT}, {"role": "user", "content": text[:6000]}],
-        reasoning_effort="low",
         max_completion_tokens=8192,
+        **kw,
     )
     m = re.search(r"\{.*\}", r.choices[0].message.content or "", re.S)
     return json.loads(m.group(0)) if m else None
