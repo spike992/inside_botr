@@ -4,11 +4,15 @@ Discord stock-news alert bot with % tracking.
 - Polls press-release wires + SEC 8-K filings every POLL_SECONDS
 - Amazon Ergo (Bedrock) decides if an item is a likely upward catalyst
 - Posts alerts to a Discord channel, then follow-ups after 15m / 1h / 1d with the % move
+  (alerts outside regular market hours are tracked from the next market open)
+- Every posted item has an "Ask AI" button for follow-up questions about that news
 - Slash commands: /report (hit-rate and avg %), /recent (last alerts)
 
 Run:  python bot.py
 """
 import os, re, json, time, sqlite3, html, asyncio, threading
+from datetime import datetime, timedelta, timezone, time as dtime
+from zoneinfo import ZoneInfo
 
 import requests, feedparser, yfinance as yf
 import discord
@@ -28,8 +32,12 @@ SEC_UA = os.environ["SEC_USER_AGENT"]             # e.g. "Gasper Test gasper@exa
 MODEL = os.getenv("MODEL", "global.amazon.ergo-1.0")
 MIN_CONF = float(os.getenv("MIN_CONFIDENCE", "0.7"))
 POLL_SEC = int(os.getenv("POLL_SECONDS", "60"))
-CHECKPOINTS = {15: "15m", 60: "1h", 1440: "1d"}   # minutes after alert
+CHECKPOINTS = {15: "15m", 60: "1h", 1440: "1d"}   # minutes after alert (or after next open)
 BENCH = "SPY"
+MAX_TRIES = 3                                     # LLM attempts per item before giving up
+
+ET = ZoneInfo("America/New_York")
+MARKET_OPEN, MARKET_CLOSE = dtime(9, 30), dtime(16, 0)   # NYSE holidays are not handled
 
 FEEDS = {
     "prnewswire": "https://www.prnewswire.com/rss/news-releases-list.rss",
@@ -57,6 +65,11 @@ product marketing fluff, law-firm "investigation" ads.
 Rules: ticker must be the company whose stock would move (for M&A: the target usually moves up).
 Use null ticker if not a US-listed company. Be conservative; routine PR = neutral."""
 
+ANSWER_PROMPT = """You are a markets assistant in a Discord server. People ask follow-up questions about
+the news item below. Ground your answer in the item text. You may add general finance/market knowledge,
+but say clearly when something is not stated in the item or when you are unsure, and never invent figures.
+Keep answers under 180 words, plain text. Don't tell people to buy or sell."""
+
 # ---------------- db (shared between threads) ----------------
 db = sqlite3.connect(os.getenv("DB_PATH", "bot.db"), check_same_thread=False)
 lock = threading.Lock()
@@ -69,7 +82,20 @@ with lock:
     CREATE TABLE IF NOT EXISTS checks (
       alert_id INTEGER, minutes INTEGER, price REAL, bench REAL, pct REAL, excess REAL,
       PRIMARY KEY (alert_id, minutes));
+    CREATE TABLE IF NOT EXISTS items (
+      id INTEGER PRIMARY KEY, ts REAL, source TEXT, title TEXT, link TEXT,
+      ticker TEXT, text TEXT, analysis TEXT);
+    CREATE TABLE IF NOT EXISTS msgmap (message_id INTEGER PRIMARY KEY, item_id INTEGER);
+    CREATE TABLE IF NOT EXISTS qa (item_id INTEGER, ts REAL, user TEXT, question TEXT, answer TEXT);
     """)
+    # migrate older databases
+    # session: regular | pre | post | closed;  base_ts: time % tracking starts;  p_prev: last price at alert
+    for col in ("session TEXT", "base_ts REAL", "p_prev REAL", "item_id INTEGER"):
+        try:
+            db.execute(f"ALTER TABLE alerts ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass                          # column already exists
+    db.commit()
 
 def q(sql, args=(), commit=False):
     with lock:
@@ -79,11 +105,11 @@ def q(sql, args=(), commit=False):
             db.commit()
         return rows
 
-def seen(key):
-    if q("SELECT 1 FROM seen WHERE id=?", (key,)):
-        return True
-    q("INSERT INTO seen VALUES (?)", (key,), commit=True)
-    return False
+def is_seen(key):
+    return bool(q("SELECT 1 FROM seen WHERE id=?", (key,)))
+
+def mark_seen(key):
+    q("INSERT OR IGNORE INTO seen VALUES (?)", (key,), commit=True)
 
 # ---------------- helpers ----------------
 def strip_html(s):
@@ -97,28 +123,65 @@ def price(sym):
     except Exception:
         return None
 
-def classify(text):
-    kw = {} if REASONING == "off" else {"reasoning_effort": REASONING}
-    r = llm.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "system", "content": PROMPT}, {"role": "user", "content": text[:6000]}],
-        max_completion_tokens=8192,
-        **kw,
-    )
-    m = re.search(r"\{.*\}", r.choices[0].message.content or "", re.S)
-    return json.loads(m.group(0)) if m else None
+def to_float(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
 
-_cik_map = None
-def cik_to_ticker(cik):
-    global _cik_map
-    if _cik_map is None:
+def market_session(ts):
+    d = datetime.fromtimestamp(ts, ET)
+    if d.weekday() >= 5:
+        return "closed"
+    if d.time() < MARKET_OPEN:
+        return "pre"
+    return "regular" if d.time() < MARKET_CLOSE else "post"
+
+def next_open(ts):
+    d = datetime.fromtimestamp(ts, ET)
+    day = d.date()
+    if d.weekday() >= 5 or d.time() >= MARKET_OPEN:
+        day += timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return datetime.combine(day, MARKET_OPEN, ET).timestamp()
+
+def chat(messages, max_tokens):
+    kw = {} if REASONING == "off" else {"reasoning_effort": REASONING}
+    r = llm.chat.completions.create(model=MODEL, messages=messages, max_completion_tokens=max_tokens, **kw)
+    return r.choices[0].message.content or ""
+
+def extract_json(s):
+    """First JSON object in s that looks like a classification (tolerates extra text/braces)."""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(s):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = dec.raw_decode(s, i)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and ("direction" in obj or "relevant" in obj):
+            return obj
+    return None
+
+def classify(text):
+    out = chat([{"role": "system", "content": PROMPT}, {"role": "user", "content": text[:6000]}], 8192)
+    return extract_json(out)
+
+_cik_map, _cik_tried = None, 0.0
+def cik_map():
+    """CIK -> ticker map, or None if SEC is unreachable (retried every 10 min, never cached as empty)."""
+    global _cik_map, _cik_tried
+    if _cik_map is None and time.time() - _cik_tried > 600:
+        _cik_tried = time.time()
         try:
             data = requests.get("https://www.sec.gov/files/company_tickers.json",
                                 headers=SEC_HEADERS, timeout=30).json()
             _cik_map = {int(v["cik_str"]): v["ticker"] for v in data.values()}
-        except Exception:
-            _cik_map = {}
-    return _cik_map.get(int(cik))
+        except Exception as e:
+            print(f"CIK map fetch failed (retry in 10 min): {e}")
+    return _cik_map
 
 def edgar_text(index_url):
     try:
@@ -134,127 +197,259 @@ def edgar_text(index_url):
     return ""
 
 # ---------------- one polling cycle (runs in a worker thread) ----------------
+primed = set()      # feeds whose existing backlog has been marked seen since startup
+
 def new_items():
+    """Yields (key, src, title, summary, link, hint). Items yielded are NOT marked seen yet."""
     for src, url in FEEDS.items():
         try:
             hdr = SEC_HEADERS if src.startswith("edgar") else {"User-Agent": "Mozilla/5.0"}
             feed = feedparser.parse(requests.get(url, headers=hdr, timeout=20).content)
         except Exception as e:
             print(f"[{src}] fetch error: {e}"); continue
+        first = src not in primed
         for e in feed.entries:
             key = e.get("id") or e.get("link")
-            if not key or seen(key):
+            if not key or is_seen(key):
                 continue
+            if first:                     # first successful fetch: only mark the backlog as seen
+                mark_seen(key); continue
             title, summary, link = e.get("title", ""), strip_html(e.get("summary", "")), e.get("link", "")
             hint = None
             if src == "edgar_8k":
-                if not any(f"Item {i}" in summary for i in EDGAR_ITEMS):
-                    continue
                 m = re.search(r"\((\d{10})\)", title)
-                hint = cik_to_ticker(m.group(1)) if m else None
+                if not m or not any(f"Item {i}" in summary for i in EDGAR_ITEMS):
+                    mark_seen(key); continue
+                cmap = cik_map()
+                if cmap is None:
+                    continue              # SEC map unavailable: leave unseen, retry next cycle
+                hint = cmap.get(int(m.group(1)))
                 if not hint:
-                    continue
+                    mark_seen(key); continue
                 summary += "\n" + edgar_text(link)
             elif not re.search(r"(NYSE|NASDAQ|Nasdaq|NYSE American|OTC)\s*:", title + " " + summary):
-                continue
-            yield src, title, summary, link, hint
+                mark_seen(key); continue
+            yield key, src, title, summary, link, hint
+        primed.add(src)
+
+def save_item(src, title, link, tic, text, c):
+    q("INSERT INTO items (ts,source,title,link,ticker,text,analysis) VALUES (?,?,?,?,?,?,?)",
+      (time.time(), src, title, link, tic, text[:6000], json.dumps(c)), commit=True)
+    return q("SELECT last_insert_rowid()")[0][0]
 
 def process(src, title, summary, link, hint):
+    """Returns a list of (channel_id, embed, item_id) to post, or None if the LLM step failed."""
     text = f"SOURCE: {src}\nTITLE: {title}\n" + (f"KNOWN TICKER: {hint}\n" if hint else "") + f"TEXT: {summary}"
     try:
         c = classify(text)
     except Exception as e:
         print("LLM error:", e); return None
     if not c:
-        return []
-    posts = []
-    tldr = (c.get("tldr") or "").strip()
+        print(f"LLM returned no usable JSON: {title[:80]}"); return None
+    tldr = str(c.get("tldr") or "").strip()
     direction = c.get("direction", "neutral")
+    event = str(c.get("event") or "News")
     tic = str(c.get("ticker") or "").upper().replace(".", "-") or None
-    conf = float(c.get("confidence") or 0)
+    conf = to_float(c.get("confidence"))
 
     # 1) bullish alert (tracked for %)
     if direction == "up" and tic:
-        p0, b0 = price(tic), price(BENCH)
-        if p0 is None:
+        now = time.time()
+        last = price(tic)
+        if last is None:
             print(f"skip  {tic:<6} no price (yfinance) {title[:70]}")
         else:
             notify = conf >= MIN_CONF
-            q("INSERT INTO alerts (ts,source,title,link,ticker,event,confidence,notified,p0,b0) VALUES (?,?,?,?,?,?,?,?,?,?)",
-              (time.time(), src, title, link, tic, c.get("event"), conf, int(notify), p0, b0), commit=True)
-            print(f"{'ALERT' if notify else 'track'} {tic} {conf:.2f} {title[:80]}")
+            session = market_session(now)
+            if session == "regular":
+                p0, b0, base_ts, p_prev = last, price(BENCH), now, None
+            else:                         # stale quote now; base price is taken at the next open
+                p0, b0, base_ts, p_prev = None, None, next_open(now), last
+            item_id = save_item(src, title, link, tic, text, c)
+            q("INSERT INTO alerts (ts,source,title,link,ticker,event,confidence,notified,p0,b0,"
+              "session,base_ts,p_prev,item_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (now, src, title, link, tic, event, conf, int(notify), p0, b0, session, base_ts, p_prev, item_id),
+              commit=True)
+            print(f"{'ALERT' if notify else 'track'} {tic} {conf:.2f} [{session}] {title[:80]}")
             if notify:
-                emb = discord.Embed(title=f"📈 {tic} — {c.get('event')}", url=link or None,
-                                    description=f"**{title[:240]}**\n{tldr}\n*Why bullish:* {c.get('reason', '')}",
+                emb = discord.Embed(title=f"📈 {tic} — {event}"[:256], url=link or None,
+                                    description=f"**{title[:240]}**\n{tldr}\n*Why bullish:* "
+                                                f"{c.get('reason', '')}"[:4000],
                                     color=0x2ecc71)
                 emb.add_field(name="Confidence", value=f"{conf:.2f}")
-                emb.add_field(name="Price at alert", value=f"{p0:.2f}")
+                if session == "regular":
+                    emb.add_field(name="Price at alert", value=f"{p0:.2f}")
+                else:
+                    emb.add_field(name="Last price", value=f"{last:.2f}")
+                    emb.add_field(name="Tracking", value=f"from next open ({session}-market alert)")
                 emb.set_footer(text=src)
-                posts.append((CHANNEL_ID, emb))
-                return posts              # posted as alert; don't duplicate it in the news feed
+                return [(CHANNEL_ID, emb, item_id)]   # don't duplicate it in the news feed
 
     # 2) every other relevant economy item -> news feed with TL;DR
     if c.get("relevant"):
         icon, color = {"up": ("🟢", 0x2ecc71), "down": ("🔴", 0xe74c3c)}.get(direction, ("⚪", 0x95a5a6))
-        head = f"{icon} {tic + ' — ' if tic else ''}{c.get('event') or 'News'}"
+        head = f"{icon} {tic + ' — ' if tic else ''}{event}"
         emb = discord.Embed(title=head[:250], url=link or None,
-                            description=f"{tldr or title[:240]}", color=color)
+                            description=(tldr or title[:240])[:4000], color=color)
         emb.set_footer(text=f"{src} · {title[:150]}")
-        posts.append((NEWS_CHANNEL_ID, emb))
+        item_id = save_item(src, title, link, tic, text, c)
         print(f"news  {tic or '-':<6} {direction:<7} {title[:80]}")
-    else:
-        print(f"skip  {tic or '-':<6} irrelevant {title[:80]}")
-    return posts
+        return [(NEWS_CHANNEL_ID, emb, item_id)]
+    print(f"skip  {tic or '-':<6} irrelevant {title[:80]}")
+    return []
 
 def run_checks():
     msgs, now = [], time.time()
-    for aid, ts, tic, p0, b0, notified in q("SELECT id,ts,ticker,p0,b0,notified FROM alerts WHERE ts > ?",
-                                            (now - 2 * 86400,)):
+    rows = q("SELECT id, COALESCE(base_ts, ts), ticker, p0, b0, notified, p_prev FROM alerts "
+             "WHERE COALESCE(base_ts, ts) > ?", (now - 2 * 86400,))
+    for aid, t0, tic, p0, b0, notified, p_prev in rows:
+        if now < t0:
+            continue                      # off-hours alert, market not open yet
+        if p0 is None:                    # first poll after the open: set the base price
+            p0, b0 = price(tic), price(BENCH)
+            if p0 is None:
+                continue
+            q("UPDATE alerts SET p0=?, b0=? WHERE id=?", (p0, b0, aid), commit=True)
+            if notified and p_prev:
+                gap = (p0 / p_prev - 1) * 100
+                msgs.append((CHANNEL_ID, f"🔔 **{tic}** market open: {p0:.2f} "
+                                         f"(**{gap:+.2f}%** vs price at alert) — tracking % from here", None))
         for mins, label in CHECKPOINTS.items():
-            if now < ts + mins * 60 or q("SELECT 1 FROM checks WHERE alert_id=? AND minutes=?", (aid, mins)):
+            if now < t0 + mins * 60 or q("SELECT 1 FROM checks WHERE alert_id=? AND minutes=?", (aid, mins)):
                 continue
             p, b = price(tic), price(BENCH)
-            if p is None:
-                continue
+            if p is None or b is None or not b0:
+                continue                  # need both prices, otherwise "vs SPY" would be wrong
             pct = (p / p0 - 1) * 100
-            excess = pct - ((b / b0 - 1) * 100 if b and b0 else 0)
+            excess = pct - (b / b0 - 1) * 100
             q("INSERT INTO checks VALUES (?,?,?,?,?,?)", (aid, mins, p, b, pct, excess), commit=True)
             if notified:
                 icon = "🟢" if pct > 0 else "🔴"
-                msgs.append((CHANNEL_ID, f"{icon} **{tic}** after {label}: **{pct:+.2f}%** (vs SPY {excess:+.2f}%)"))
+                msgs.append((CHANNEL_ID, f"{icon} **{tic}** after {label}: **{pct:+.2f}%** "
+                                         f"(vs {BENCH} {excess:+.2f}%)", None))
     return msgs
 
-first_cycle = True
+fails = {}          # item key -> failed LLM attempts
 def cycle():
-    """Returns a list of things to post (embeds or strings)."""
-    global first_cycle
+    """Returns a list of (channel_id, embed_or_text, item_id_or_None) to post."""
     out, n = [], 0
-    for it in new_items():
-        if first_cycle:
-            continue                      # first pass after start: only mark existing items as seen
+    for key, *it in new_items():
         n += 1
-        out += process(*it) or []
+        try:
+            res = process(*it)
+        except Exception as e:            # one bad item must not drop the rest of the batch
+            print(f"process error: {e!r} — {it[1][:80]}"); res = None
+        if res is None:
+            fails[key] = fails.get(key, 0) + 1
+            if fails[key] < MAX_TRIES:
+                continue                  # stays unseen -> retried next cycle
+            print(f"giving up after {MAX_TRIES} tries: {it[1][:80]}")
+            res = []
+        fails.pop(key, None)
+        mark_seen(key)
+        out += res
     if n:
         print(f"-- checked {n} new item(s) with Ergo")
-    first_cycle = False
-    out += run_checks()
+    try:
+        out += run_checks()
+    except Exception as e:
+        print("checks error:", e)
     return out
 
+# ---------------- follow-up questions ----------------
+def answer_question(item_id, question, user):
+    row = q("SELECT source,title,link,ticker,text,analysis,ts FROM items WHERE id=?", (item_id,))
+    if not row:
+        return None
+    _, _, link, tic, text, analysis, ts = row[0]
+    seen_at = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    ctx = (f"NEWS ITEM (seen by the bot at {seen_at}, now {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC)\n"
+           f"{text}\nLINK: {link}\nBOT'S INITIAL ANALYSIS: {analysis}")
+    if tic:
+        p = price(tic)
+        a = q("SELECT p0 FROM alerts WHERE item_id=? AND p0 IS NOT NULL", (item_id,))
+        if p:
+            ctx += f"\nCURRENT PRICE {tic}: {p:.2f}"
+            if a and a[0][0]:
+                ctx += f" ({(p / a[0][0] - 1) * 100:+.2f}% since tracking started at {a[0][0]:.2f})"
+    msgs = [{"role": "system", "content": ANSWER_PROMPT + "\n\n" + ctx}]
+    for qq, aa in reversed(q("SELECT question, answer FROM qa WHERE item_id=? ORDER BY ts DESC LIMIT 4",
+                             (item_id,))):
+        msgs += [{"role": "user", "content": qq}, {"role": "assistant", "content": aa}]
+    msgs.append({"role": "user", "content": question})
+    ans = chat(msgs, 4096).strip()
+    if ans:
+        q("INSERT INTO qa VALUES (?,?,?,?,?)", (item_id, time.time(), user, question, ans), commit=True)
+    return ans
+
+class AskModal(discord.ui.Modal, title="Ask AI about this news"):
+    question = discord.ui.TextInput(label="Your question", style=discord.TextStyle.paragraph,
+                                    max_length=400, placeholder="e.g. How big is this deal vs. their market cap?")
+
+    def __init__(self, item_id):
+        super().__init__()
+        self.item_id = item_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(thinking=True)
+        question = self.question.value.strip()
+        try:
+            ans = await asyncio.to_thread(answer_question, self.item_id, question, str(interaction.user))
+        except Exception as e:
+            print("answer error:", e); ans = None
+        if not ans:
+            await interaction.followup.send("Sorry, I couldn't answer that right now — try again in a bit.")
+            return
+        emb = discord.Embed(description=f"**{interaction.user.display_name} asked:** {question}\n\n{ans}"[:4096],
+                            color=0x5865f2)
+        msg = await interaction.followup.send(embed=emb, view=AskView(), wait=True)
+        q("INSERT OR REPLACE INTO msgmap VALUES (?,?)", (msg.id, self.item_id), commit=True)
+
+class AskView(discord.ui.View):
+    """Persistent button (survives restarts); the item is looked up by message id."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Ask AI", emoji="💬", style=discord.ButtonStyle.secondary, custom_id="ask_ai")
+    async def ask(self, interaction: discord.Interaction, button: discord.ui.Button):
+        row = q("SELECT item_id FROM msgmap WHERE message_id=?", (interaction.message.id,))
+        if not row:
+            await interaction.response.send_message("I don't have the context for this message anymore.",
+                                                    ephemeral=True)
+            return
+        await interaction.response.send_modal(AskModal(row[0][0]))
+
 # ---------------- reports ----------------
+def _stat_line(label, group, rows):
+    n = len(rows)
+    hit = sum(r[0] > 0 for r in rows) / n * 100
+    avg = sum(r[0] for r in rows) / n
+    ex = f"{sum(r[1] for r in rows) / n:>+8.2f}%" if rows[0][1] is not None else f"{'-':>9}"
+    return f"{label:<5}{group:<10}{n:>4}{hit:>7.1f}%{avg:>+8.2f}%{ex}"
+
 def report_text():
-    lines = [f"{'chk':<5}{'group':<10}{'n':>4}{'hit%':>8}{'avg%':>9}{'vsSPY':>9}"]
+    who_groups = (("notif", "a.notified=1"), ("all", "1=1"))
+    sess_groups = (("in", "COALESCE(a.session,'regular')='regular'"),
+                   ("off", "COALESCE(a.session,'regular')!='regular'"))
+    lines = [f"{'chk':<5}{'group':<10}{'n':>4}{'hit%':>8}{'avg%':>9}{'vs' + BENCH:>9}"]
     for mins, label in CHECKPOINTS.items():
-        for name, cond in (("notified", "a.notified=1"), ("all", "1=1")):
-            rows = q(f"SELECT c.pct, c.excess FROM checks c JOIN alerts a ON a.id=c.alert_id "
-                     f"WHERE c.minutes=? AND {cond}", (mins,))
-            if rows:
-                n = len(rows)
-                hit = sum(r[0] > 0 for r in rows) / n * 100
-                lines.append(f"{label:<5}{name:<10}{n:>4}{hit:>7.1f}%"
-                             f"{sum(r[0] for r in rows)/n:>+8.2f}%{sum(r[1] for r in rows)/n:>+8.2f}%")
+        for who, wcond in who_groups:
+            for sess, scond in sess_groups:
+                rows = q(f"SELECT c.pct, c.excess FROM checks c JOIN alerts a ON a.id=c.alert_id "
+                         f"WHERE c.minutes=? AND {wcond} AND {scond}", (mins,))
+                if rows:
+                    lines.append(_stat_line(label, f"{who}-{sess}", rows))
+    for who, wcond in who_groups:
+        rows = q(f"SELECT (a.p0/a.p_prev-1)*100, NULL FROM alerts a WHERE a.session!='regular' "
+                 f"AND a.p0 IS NOT NULL AND a.p_prev>0 AND {wcond}")
+        if rows:
+            lines.append(_stat_line("gap", f"{who}-off", rows))
     if len(lines) == 1:
         return "No checkpoints yet — wait at least 15 minutes after the first alert."
-    return "```\n" + "\n".join(lines) + "\n```"
+    return ("```\n" + "\n".join(lines) + "\n```\n"
+            "in =alert during market hours, % from alert price · "
+            "off = pre/after-hours/weekend alert, % from next open · "
+            "gap = next open vs last price at alert")
 
 def recent_text(n=10):
     rows = q("SELECT datetime(ts,'unixepoch'), ticker, confidence, event, "
@@ -269,7 +464,7 @@ def recent_text(n=10):
 
 # ---------------- discord ----------------
 intents = discord.Intents.default()
-client = discord.Client(intents=intents)
+client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = app_commands.CommandTree(client)
 
 @tree.command(name="report", description="Hit-rate and average % move after alerts")
@@ -286,19 +481,22 @@ async def poller():
         posts = await asyncio.to_thread(cycle)
     except Exception as e:
         print("cycle error:", e); return
-    for ch_id, p in posts:
+    for ch_id, p, item_id in posts:
         try:
             channel = client.get_channel(ch_id) or await client.fetch_channel(ch_id)
             if isinstance(p, discord.Embed):
-                await channel.send(embed=p)
+                msg = await channel.send(embed=p, view=AskView() if item_id else None)
             else:
-                await channel.send(p)
+                msg = await channel.send(p)
+            if item_id:
+                q("INSERT OR REPLACE INTO msgmap VALUES (?,?)", (msg.id, item_id), commit=True)
         except Exception as e:
             print(f"discord send error (channel {ch_id}): {e}")
 
 @client.event
 async def on_ready():
     if not poller.is_running():
+        client.add_view(AskView())        # re-attach "Ask AI" buttons on old messages
         poller.start()                    # start polling even if command sync fails
     print(f"Logged in as {client.user}. Polling every {POLL_SEC}s.")
     print("Bot is in servers:", [(g.name, g.id) for g in client.guilds])
