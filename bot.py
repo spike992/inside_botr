@@ -30,7 +30,7 @@ MIN_CONF = float(os.getenv("MIN_CONFIDENCE", "0.7"))
 POLL_SEC = int(os.getenv("POLL_SECONDS", "60"))
 CHECKPOINTS = {15: "15m", 60: "1h", 1440: "1d"}   # minutes after alert
 BENCH = "SPY"
-
+ 
 FEEDS = {
     "prnewswire": "https://www.prnewswire.com/rss/news-releases-list.rss",
     "globenewswire": "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies",
