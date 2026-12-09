@@ -1,7 +1,9 @@
 """
 Discord stock-news alert bot with % tracking.
 
-- Polls press-release wires + SEC 8-K filings every POLL_SECONDS
+- News sources (switch with FEEDS_ENABLED): Alpaca/Benzinga real-time WebSocket (push),
+  SEC 8-K filings (own fast loop, EDGAR_POLL_SECONDS), PR Newswire + GlobeNewswire RSS (POLL_SECONDS)
+- The same story from several sources is processed once: the first source to deliver it wins
 - Amazon Ergo (Bedrock) decides if an item is a likely upward catalyst
 - Posts alerts to a Discord channel, then follow-ups after 15m / 1h / 1d with the % move
   (alerts outside regular market hours are tracked from the next market open)
@@ -12,11 +14,12 @@ Discord stock-news alert bot with % tracking.
 Run:  python bot.py
 """
 import os, re, json, time, sqlite3, html, asyncio, threading, calendar, math, statistics
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone, time as dtime
 from zoneinfo import ZoneInfo
 
 import requests, feedparser, yfinance as yf
+import aiohttp                                    # installed with discord.py
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -33,7 +36,14 @@ GUILD_ID = os.getenv("DISCORD_GUILD_ID")          # optional: makes slash comman
 SEC_UA = os.environ["SEC_USER_AGENT"]             # e.g. "Gasper Test gasper@example.com"
 MODEL = os.getenv("MODEL", "global.amazon.ergo-1.0")
 MIN_CONF = float(os.getenv("MIN_CONFIDENCE", "0.7"))
-POLL_SEC = int(os.getenv("POLL_SECONDS", "30"))
+POLL_SEC = int(os.getenv("POLL_SECONDS", "30"))              # RSS feeds + % checkpoints
+EDGAR_POLL_SEC = int(os.getenv("EDGAR_POLL_SECONDS", "10"))  # SEC 8-K feed
+ALPACA_KEY_ID, ALPACA_SECRET = os.getenv("ALPACA_KEY_ID"), os.getenv("ALPACA_SECRET")
+ALPACA_NEWS_URL = "wss://stream.data.alpaca.markets/v1beta1/news"
+ALL_SOURCES = ("alpaca_benzinga", "prnewswire", "globenewswire", "edgar_8k")
+ENABLED = {s.strip() for s in (os.getenv("FEEDS_ENABLED") or ",".join(ALL_SOURCES)).split(",") if s.strip()}
+DEDUP_SOURCES = {"alpaca_benzinga", "prnewswire", "globenewswire"}   # EDGAR titles are just company names
+DEDUP_WINDOW = 6 * 3600                           # same headline within 6h = same story
 WORKERS = int(os.getenv("WORKERS", "6"))          # items analysed in parallel
 SEC_MIN_INTERVAL = 0.125                          # <= 8 req/s to sec.gov (fair-access limit is 10)
 CHECKPOINTS = {15: "15m", 60: "1h", 1440: "1d"}   # minutes after alert (or after next open)
@@ -49,6 +59,7 @@ FEEDS = {
     "edgar_8k": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&company=&dateb=&owner=include&start=0&count=40&output=atom",
 }
 EDGAR_ITEMS = ("1.01", "2.01", "2.02", "7.01", "8.01")
+RSS_SOURCES = [s for s in ("prnewswire", "globenewswire") if s in ENABLED]
 
 # Any OpenAI-compatible endpoint works (Bedrock by default, or e.g. OpenRouter)
 llm = OpenAI(
@@ -91,6 +102,13 @@ with lock:
       ticker TEXT, text TEXT, analysis TEXT);
     CREATE TABLE IF NOT EXISTS msgmap (message_id INTEGER PRIMARY KEY, item_id INTEGER);
     CREATE TABLE IF NOT EXISTS qa (item_id INTEGER, ts REAL, user TEXT, question TEXT, answer TEXT);
+    -- one row per story (normalised headline); first_source won the race
+    CREATE TABLE IF NOT EXISTS headlines (
+      id INTEGER PRIMARY KEY, norm TEXT, first_source TEXT, first_ts REAL, item_key TEXT);
+    CREATE INDEX IF NOT EXISTS headlines_norm ON headlines(norm);
+    -- when each source delivered each story
+    CREATE TABLE IF NOT EXISTS arrivals (
+      story_id INTEGER, source TEXT, arrival_ts REAL, pub_ts REAL, PRIMARY KEY (story_id, source));
     """)
     # migrate older databases
     # alerts.session: regular | pre | post | closed;  base_ts: time % tracking starts;  p_prev: last price at alert
@@ -146,6 +164,42 @@ def sec_get(url, timeout=20):
             time.sleep(wait)
         _sec_next = time.monotonic() + SEC_MIN_INTERVAL
     return requests.get(url, headers=SEC_HEADERS, timeout=timeout)
+
+def parse_iso(s):
+    """'2026-12-09T14:30:05Z' (or with fractional seconds / offset) -> UTC epoch, or None."""
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(re.sub(r"\.\d+", "", str(s)).replace("Z", "+00:00"))
+        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return None
+
+def norm_headline(title):
+    return re.sub(r"[\W_]+", "", (title or "").lower())[:80]
+
+def claim(key, src, title, pub_ts):
+    """Record that src delivered this story now. True = process it; False = a source already
+    delivered the same story (it was first), so this one is a duplicate."""
+    now = time.time()
+    norm = norm_headline(title)
+    if src not in DEDUP_SOURCES or len(norm) < 20:
+        norm = "key:" + key               # never deduplicated (too short / not a headline)
+    with lock:
+        row = db.execute("SELECT id, first_source, first_ts, item_key FROM headlines "
+                         "WHERE norm=? AND first_ts>? ORDER BY first_ts DESC LIMIT 1",
+                         (norm, now - DEDUP_WINDOW)).fetchone()
+        if row is None:
+            sid = db.execute("INSERT INTO headlines (norm,first_source,first_ts,item_key) VALUES (?,?,?,?)",
+                             (norm, src, now, key)).lastrowid
+        else:
+            sid = row[0]
+        db.execute("INSERT OR IGNORE INTO arrivals VALUES (?,?,?,?)", (sid, src, now, pub_ts))
+        db.commit()
+    if row is None or row[3] == key:      # first arrival, or a retry of the winning item
+        return True
+    print(f"dup   {src:<15} duplicate from {src}, +{now - row[2]:.0f}s later than {row[1]}: {title[:60]}")
+    return False
 
 def published_ago(pub_ts):
     if not pub_ts:
@@ -227,43 +281,43 @@ def edgar_text(index_url):
 # ---------------- one polling cycle (runs in a worker thread) ----------------
 primed = set()      # feeds whose existing backlog has been marked seen since startup
 
-def new_items():
-    """Yields (key, src, title, summary, link, hint, pub_ts). Items yielded are NOT marked seen yet."""
-    for src, url in FEEDS.items():
-        try:
-            if src.startswith("edgar"):
-                resp = sec_get(url)
-            else:
-                resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-            feed = feedparser.parse(resp.content)
-        except Exception as e:
-            print(f"[{src}] fetch error: {e}"); continue
-        first = src not in primed
-        for e in feed.entries:
-            key = e.get("id") or e.get("link")
-            if not key or is_seen(key):
-                continue
-            if first:                     # first successful fetch: only mark the backlog as seen
+def feed_items(src):
+    """Yields (key, src, title, summary, link, hint, pub_ts) for one polled feed.
+    Items yielded are NOT marked seen yet."""
+    try:
+        if src == "edgar_8k":
+            resp = sec_get(FEEDS[src])
+        else:
+            resp = requests.get(FEEDS[src], headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        feed = feedparser.parse(resp.content)
+    except Exception as e:
+        print(f"[{src}] fetch error: {e}"); return
+    first = src not in primed
+    for e in feed.entries:
+        key = e.get("id") or e.get("link")
+        if not key or is_seen(key):
+            continue
+        if first:                         # first successful fetch: only mark the backlog as seen
+            mark_seen(key); continue
+        title, summary, link = e.get("title", ""), strip_html(e.get("summary", "")), e.get("link", "")
+        pp = e.get("published_parsed") or e.get("updated_parsed")     # struct_time in UTC
+        pub_ts = calendar.timegm(pp) if pp else None
+        hint = None
+        if src == "edgar_8k":
+            m = re.search(r"\((\d{10})\)", title)
+            if not m or not any(f"Item {i}" in summary for i in EDGAR_ITEMS):
                 mark_seen(key); continue
-            title, summary, link = e.get("title", ""), strip_html(e.get("summary", "")), e.get("link", "")
-            pp = e.get("published_parsed") or e.get("updated_parsed")     # struct_time in UTC
-            pub_ts = calendar.timegm(pp) if pp else None
-            hint = None
-            if src == "edgar_8k":
-                m = re.search(r"\((\d{10})\)", title)
-                if not m or not any(f"Item {i}" in summary for i in EDGAR_ITEMS):
-                    mark_seen(key); continue
-                cmap = cik_map()
-                if cmap is None:
-                    continue              # SEC map unavailable: leave unseen, retry next cycle
-                hint = cmap.get(int(m.group(1)))
-                if not hint:
-                    mark_seen(key); continue
-                # the exhibit text is downloaded later in process(), in parallel
-            elif not re.search(r"(NYSE|NASDAQ|Nasdaq|NYSE American|OTC)\s*:", title + " " + summary):
+            cmap = cik_map()
+            if cmap is None:
+                continue                  # SEC map unavailable: leave unseen, retry next cycle
+            hint = cmap.get(int(m.group(1)))
+            if not hint:
                 mark_seen(key); continue
-            yield key, src, title, summary, link, hint, pub_ts
-        primed.add(src)
+            # the exhibit text is downloaded later in process(), in parallel
+        elif not re.search(r"(NYSE|NASDAQ|Nasdaq|NYSE American|OTC)\s*:", title + " " + summary):
+            mark_seen(key); continue
+        yield key, src, title, summary, link, hint, pub_ts
+    primed.add(src)
 
 def save_item(src, title, link, tic, text, c, pub_ts):
     return q_insert("INSERT INTO items (ts,source,title,link,ticker,text,analysis,pub_ts) VALUES (?,?,?,?,?,?,?,?)",
@@ -365,58 +419,150 @@ def run_checks():
     return msgs
 
 fails, fails_lock = {}, threading.Lock()     # item key -> failed LLM attempts
+inflight, inflight_lock = set(), threading.Lock()
 executor = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="item")
 
-def handle_item(loop, key, src, title, summary, link, hint, pub_ts):
+def handle_item(loop, key, src, title, summary, link, hint, pub_ts, push):
     """Worker thread: analyse one item and post it to Discord the moment it's done."""
     try:
-        res = process(src, title, summary, link, hint, pub_ts)
-    except Exception as e:                # one bad item must not affect the others
-        print(f"process error: {e!r} — {title[:80]}"); res = None
-    if res is None:
+        while True:
+            try:
+                res = process(src, title, summary, link, hint, pub_ts)
+            except Exception as e:        # one bad item must not affect the others
+                print(f"process error: {e!r} — {title[:80]}"); res = None
+            if res is not None:
+                break
+            with fails_lock:
+                fails[key] = n = fails.get(key, 0) + 1
+            if n >= MAX_TRIES:
+                print(f"giving up after {MAX_TRIES} tries: {title[:80]}"); res = []
+                break
+            if not push:
+                return                    # polled item stays unseen -> retried on the next poll
+            time.sleep(5 * n)             # pushed item won't be delivered again: retry here
         with fails_lock:
-            fails[key] = fails.get(key, 0) + 1
-            give_up = fails[key] >= MAX_TRIES
-        if not give_up:
-            return                        # stays unseen -> retried next cycle
-        print(f"giving up after {MAX_TRIES} tries: {title[:80]}")
-        res = []
-    with fails_lock:
-        fails.pop(key, None)
-    mark_seen(key)
-    if not res:
-        return
-    try:
-        sent = asyncio.run_coroutine_threadsafe(send_posts(res), loop).result(timeout=120)
-    except Exception as e:
-        print(f"post error: {e!r} — {title[:80]}"); return
-    for item_id, posted_ts in sent:
-        q("UPDATE items SET posted_ts=? WHERE id=?", (posted_ts, item_id), commit=True)
-        lag = f"{posted_ts - pub_ts:.0f}s" if pub_ts else "unknown"
-        print(f"lag   {src:<14} {lag:>7}  {title[:70]}")
-
-def cycle(loop):
-    """Runs in a thread. Items are posted by the workers as they finish; returns the
-    % follow-up messages as a list of (channel_id, text, None) for the poller to send."""
-    t0 = time.monotonic()
-    futs, keys = [], set()
-    for key, *it in new_items():          # workers start while later feeds are still being fetched
-        if key in keys:
-            continue
-        keys.add(key)
-        futs.append(executor.submit(handle_item, loop, key, *it))
-    for f in futs:                        # wait, so the next cycle can't pick up in-flight items
+            fails.pop(key, None)
+        mark_seen(key)
+        if not res:
+            return
         try:
-            f.result()
+            sent = asyncio.run_coroutine_threadsafe(send_posts(res), loop).result(timeout=120)
         except Exception as e:
-            print("worker error:", e)
+            print(f"post error: {e!r} — {title[:80]}"); return
+        for item_id, posted_ts in sent:
+            q("UPDATE items SET posted_ts=? WHERE id=?", (posted_ts, item_id), commit=True)
+            lag = f"{posted_ts - pub_ts:.0f}s" if pub_ts else "unknown"
+            print(f"lag   {src:<15} {lag:>7}  {title[:70]}")
+    finally:
+        with inflight_lock:
+            inflight.discard(key)
+
+def _log_worker_error(fut):
+    if fut.exception():
+        print("worker error:", repr(fut.exception()))
+
+def dispatch(loop, key, src, title, summary, link, hint, pub_ts, push=False):
+    """Entry point for every new item from any source: dedup, then analyse in the thread pool.
+    Returns the Future, or None if the item was skipped."""
+    with inflight_lock:
+        if key in inflight:
+            return None
+        inflight.add(key)
     try:
-        out = run_checks()
-    except Exception as e:
-        print("checks error:", e); out = []
+        first = claim(key, src, title, pub_ts)
+    except Exception:
+        with inflight_lock:
+            inflight.discard(key)
+        raise
+    if not first:
+        mark_seen(key)
+        with inflight_lock:
+            inflight.discard(key)
+        return None
+    fut = executor.submit(handle_item, loop, key, src, title, summary, link, hint, pub_ts, push)
+    fut.add_done_callback(_log_worker_error)
+    return fut
+
+def poll_feeds(loop, sources, label):
+    """Runs in a thread: fetch the given polled feeds and analyse new items in parallel."""
+    t0 = time.monotonic()
+    futs = []
+    for src in sources:
+        for key, *it in feed_items(src):  # workers start while later feeds are still being fetched
+            f = dispatch(loop, key, *it)
+            if f:
+                futs.append(f)
+    wait(futs)                            # so the next poll can't pick up in-flight items
     if futs:
-        print(f"-- checked {len(futs)} new item(s) with Ergo, cycle took {time.monotonic() - t0:.1f}s")
-    return out
+        print(f"-- [{label}] checked {len(futs)} new item(s) with Ergo, cycle took {time.monotonic() - t0:.1f}s")
+
+_last_prune = 0.0
+def track():
+    """% checkpoints (+ hourly cleanup of old dedup rows). Returns follow-up posts."""
+    global _last_prune
+    if time.time() - _last_prune > 3600:
+        _last_prune = time.time()
+        cutoff = _last_prune - 8 * 86400
+        q("DELETE FROM arrivals WHERE arrival_ts < ?", (cutoff,), commit=True)
+        q("DELETE FROM headlines WHERE first_ts < ?", (cutoff,), commit=True)
+    return run_checks()
+
+def on_alpaca_news(loop, m):
+    """Called on the event loop for each Alpaca news message (T == "n")."""
+    title = (m.get("headline") or "").strip()
+    if m.get("id") is None or not title:
+        return
+    key = f"alpaca:{m['id']}"
+    if is_seen(key):                      # Alpaca re-sends a story when it's updated
+        return
+    syms = [str(s).upper() for s in (m.get("symbols") or [])]
+    body = " ".join(x for x in (m.get("summary") or "", strip_html(m.get("content") or "")) if x)
+    summary = (f"SYMBOLS: {', '.join(syms[:10]) or 'none'}\n"
+               f"ORIGINAL SOURCE: {m.get('source') or 'unknown'}\n{body}")[:5000]
+    dispatch(loop, key, "alpaca_benzinga", title, summary, m.get("url") or "",
+             syms[0] if syms else None, parse_iso(m.get("created_at")), push=True)
+
+async def alpaca_news():
+    """Long-lived task: Alpaca real-time news stream with reconnect + exponential backoff."""
+    loop = asyncio.get_running_loop()
+    backoff = 1
+    while True:
+        reason = "closed"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(ALPACA_NEWS_URL, heartbeat=30) as ws:
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.ERROR:
+                            reason = f"socket error {ws.exception()!r}"; break
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        data = json.loads(msg.data)
+                        for m in data if isinstance(data, list) else [data]:
+                            t = m.get("T")
+                            if t == "n":
+                                try:
+                                    on_alpaca_news(loop, m)
+                                except Exception as e:
+                                    print(f"[alpaca] bad news message: {e!r}")
+                            elif t == "success" and m.get("msg") == "connected":
+                                await ws.send_json({"action": "auth", "key": ALPACA_KEY_ID,
+                                                    "secret": ALPACA_SECRET})
+                            elif t == "success" and m.get("msg") == "authenticated":
+                                await ws.send_json({"action": "subscribe", "news": ["*"]})
+                            elif t == "subscription":
+                                print(f"[alpaca] connected, subscribed to news {m.get('news')}")
+                                backoff = 1
+                            elif t == "error":
+                                print(f"[alpaca] error {m.get('code')}: {m.get('msg')}")
+                    if reason == "closed":
+                        reason = f"closed by server (code {ws.close_code})"
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            reason = repr(e)
+        print(f"[alpaca] disconnected: {reason} — reconnecting in {backoff}s")
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 300)
 
 # ---------------- follow-up questions ----------------
 def answer_question(item_id, question, user):
@@ -525,15 +671,27 @@ def recent_text(n=10):
     return "```\n(UTC time)  ticker conf\n" + body + "\n```"
 
 def latency_text(days=7):
-    rows = q("SELECT source, posted_ts - pub_ts FROM items "
-             "WHERE pub_ts IS NOT NULL AND posted_ts IS NOT NULL AND posted_ts > ?",
-             (time.time() - days * 86400,))
-    if not rows:
-        return f"No posted items with a publish time in the last {days} days yet."
-    by_src = {}
-    for src, lag in rows:
-        by_src.setdefault(src, []).append(lag)
-    by_src["ALL"] = [lag for _, lag in rows]
+    since = time.time() - days * 86400
+    arr, post, races = {}, {}, {}
+    for src, lag in q("SELECT source, arrival_ts - pub_ts FROM arrivals "
+                      "WHERE pub_ts IS NOT NULL AND arrival_ts > ?", (since,)):
+        arr.setdefault(src, []).append(lag)
+    for src, lag in q("SELECT source, posted_ts - pub_ts FROM items "
+                      "WHERE pub_ts IS NOT NULL AND posted_ts IS NOT NULL AND posted_ts > ?", (since,)):
+        post.setdefault(src, []).append(lag)
+    # stories delivered by 2+ sources: who was first, and how far behind the others were
+    for src, won, behind in q("SELECT a.source, h.first_source = a.source, a.arrival_ts - h.first_ts "
+                              "FROM arrivals a JOIN headlines h ON h.id = a.story_id WHERE a.arrival_ts > ? "
+                              "AND a.story_id IN (SELECT story_id FROM arrivals GROUP BY story_id "
+                              "HAVING COUNT(*) > 1)", (since,)):
+        r = races.setdefault(src, [0, 0, []])
+        r[0] += 1
+        if won:
+            r[1] += 1
+        else:
+            r[2].append(behind)
+    if not arr and not post:
+        return f"No items with a publish time in the last {days} days yet."
 
     def p90(v):
         v = sorted(v)
@@ -542,12 +700,24 @@ def latency_text(days=7):
     def dur(s):
         return f"{s:.0f}s" if abs(s) < 120 else f"{s / 60:.1f}m"
 
-    lines = [f"{'source':<15}{'n':>5}{'median':>9}{'p90':>9}"]
-    for src in sorted(by_src, key=lambda s: (s == "ALL", s)):
-        v = by_src[src]
-        lines.append(f"{src:<15}{len(v):>5}{dur(statistics.median(v)):>9}{dur(p90(v)):>9}")
+    def med_p90(v):
+        return (dur(statistics.median(v)), dur(p90(v))) if v else ("-", "-")
+
+    lines = [f"{'source':<16}{'arrived':>8}{'med':>7}{'p90':>7}{'posted':>8}{'med':>7}{'p90':>7}"]
+    for src in sorted(set(arr) | set(post)):
+        a, p = arr.get(src, []), post.get(src, [])
+        lines.append(f"{src:<16}{len(a):>8}{med_p90(a)[0]:>7}{med_p90(a)[1]:>7}"
+                     f"{len(p):>8}{med_p90(p)[0]:>7}{med_p90(p)[1]:>7}")
+    if races:
+        lines += ["", f"{'duplicated':<16}{'stories':>8}{'first':>7}{'first%':>8}{'behind':>9}"]
+        for src in sorted(races, key=lambda s: -races[s][1] / races[s][0]):
+            n, won, behind = races[src]
+            lines.append(f"{src:<16}{n:>8}{won:>7}{won / n * 100:>7.0f}%"
+                         f"{dur(statistics.median(behind)) if behind else '-':>9}")
     return ("```\n" + "\n".join(lines) + "\n```\n"
-            f"lag = feed publish time → posted to Discord, last {days} days")
+            f"Last {days} days. arrived/posted = lag from publish time to the bot receiving / posting it "
+            "(median, p90). duplicated = stories that came from 2+ sources: how often each source was "
+            "first, and its median delay behind the winner when it wasn't.")
 
 # ---------------- discord ----------------
 intents = discord.Intents.default()
@@ -562,7 +732,7 @@ async def report_cmd(interaction: discord.Interaction):
 async def recent_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(await asyncio.to_thread(recent_text))
 
-@tree.command(name="latency", description="Median / p90 delay from publish to Discord post, per source (7 days)")
+@tree.command(name="latency", description="Per-source delay (publish -> arrival / post) and who's first (7 days)")
 async def latency_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(await asyncio.to_thread(latency_text))
 
@@ -584,19 +754,49 @@ async def send_posts(posts):
     return sent
 
 @tasks.loop(seconds=POLL_SEC)
-async def poller():
+async def rss_poller():
     try:
-        posts = await asyncio.to_thread(cycle, asyncio.get_running_loop())
+        await asyncio.to_thread(poll_feeds, asyncio.get_running_loop(), RSS_SOURCES, "rss")
     except Exception as e:
-        print("cycle error:", e); return
-    await send_posts(posts)               # % follow-ups (news items were already posted by the workers)
+        print("rss cycle error:", e)
+
+@tasks.loop(seconds=EDGAR_POLL_SEC)
+async def edgar_poller():
+    try:
+        await asyncio.to_thread(poll_feeds, asyncio.get_running_loop(), ["edgar_8k"], "edgar")
+    except Exception as e:
+        print("edgar cycle error:", e)
+
+@tasks.loop(seconds=POLL_SEC)
+async def tracker():
+    try:
+        posts = await asyncio.to_thread(track)
+    except Exception as e:
+        print("checks error:", e); return
+    await send_posts(posts)               # % follow-ups (news items are posted by the workers)
+
+alpaca_task = None
 
 @client.event
 async def on_ready():
-    if not poller.is_running():
+    global alpaca_task
+    if not tracker.is_running():          # on_ready fires again after reconnects: start things once
         client.add_view(AskView())        # re-attach "Ask AI" buttons on old messages
-        poller.start()                    # start polling even if command sync fails
-    print(f"Logged in as {client.user}. Polling every {POLL_SEC}s with {WORKERS} workers.")
+        tracker.start()                   # start polling even if command sync fails
+        if RSS_SOURCES:
+            rss_poller.start()
+        if "edgar_8k" in ENABLED:
+            edgar_poller.start()
+        if "alpaca_benzinga" in ENABLED:
+            if ALPACA_KEY_ID and ALPACA_SECRET:
+                alpaca_task = asyncio.create_task(alpaca_news())
+            else:
+                print("[alpaca] ALPACA_KEY_ID / ALPACA_SECRET not set — skipping the Alpaca news stream")
+        unknown = ENABLED - set(ALL_SOURCES)
+        if unknown:
+            print(f"FEEDS_ENABLED: unknown source(s) ignored: {sorted(unknown)} (valid: {', '.join(ALL_SOURCES)})")
+    print(f"Logged in as {client.user}. Sources: {sorted(ENABLED & set(ALL_SOURCES))}. "
+          f"RSS every {POLL_SEC}s, EDGAR every {EDGAR_POLL_SEC}s, {WORKERS} workers.")
     print("Bot is in servers:", [(g.name, g.id) for g in client.guilds])
     try:
         if GUILD_ID:
