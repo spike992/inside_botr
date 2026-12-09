@@ -44,6 +44,22 @@ ALL_SOURCES = ("alpaca_benzinga", "prnewswire", "globenewswire", "edgar_8k")
 ENABLED = {s.strip() for s in (os.getenv("FEEDS_ENABLED") or ",".join(ALL_SOURCES)).split(",") if s.strip()}
 DEDUP_SOURCES = {"alpaca_benzinga", "prnewswire", "globenewswire"}   # EDGAR titles are just company names
 DEDUP_WINDOW = 6 * 3600                           # same headline within 6h = same story
+# Benzinga recap/opinion headlines skipped before the LLM: comma-separated, case-insensitive regexes
+DEFAULT_ALPACA_SKIP = (r"\bwhy\b.*\b(is|are)\b.*\bmoving\b,shares (are )?trading (higher|lower),"
+                       r"stocks moving in,price target,analyst,earnings preview")
+
+def _compile_patterns(spec):
+    out = []
+    for p in (s.strip() for s in spec.split(",")):
+        if not p:
+            continue
+        try:
+            out.append(re.compile(p, re.I))
+        except re.error as e:
+            print(f"ALPACA_SKIP_PATTERNS: bad regex {p!r} ({e}), matching it as plain text")
+            out.append(re.compile(re.escape(p), re.I))
+    return out
+ALPACA_SKIP = _compile_patterns(os.getenv("ALPACA_SKIP_PATTERNS") or DEFAULT_ALPACA_SKIP)
 WORKERS = int(os.getenv("WORKERS", "6"))          # items analysed in parallel
 SEC_MIN_INTERVAL = 0.125                          # <= 8 req/s to sec.gov (fair-access limit is 10)
 CHECKPOINTS = {15: "15m", 60: "1h", 1440: "1d"}   # minutes after alert (or after next open)
@@ -516,7 +532,13 @@ def on_alpaca_news(loop, m):
     if is_seen(key):                      # Alpaca re-sends a story when it's updated
         return
     syms = [str(s).upper() for s in (m.get("symbols") or [])]
-    body = " ".join(x for x in (m.get("summary") or "", strip_html(m.get("content") or "")) if x)
+    # cheap pre-filter (like the RSS exchange-tag check): no LLM call for these
+    skip = "no symbols" if not syms else next((f"/{p.pattern}/" for p in ALPACA_SKIP if p.search(title)), None)
+    if skip:
+        mark_seen(key)                    # also ignores later updates of the same story
+        print(f"prefilter skip  alpaca  {skip}: {title[:70]}")
+        return
+    body =" ".join(x for x in (m.get("summary") or "", strip_html(m.get("content") or "")) if x)
     summary = (f"SYMBOLS: {', '.join(syms[:10]) or 'none'}\n"
                f"ORIGINAL SOURCE: {m.get('source') or 'unknown'}\n{body}")[:5000]
     dispatch(loop, key, "alpaca_benzinga", title, summary, m.get("url") or "",
