@@ -5,3 +5,4 @@ requests
 yfinance
 python-dotenv
 tzdata
+alpaca-py

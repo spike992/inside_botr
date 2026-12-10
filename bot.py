@@ -9,13 +9,17 @@ Discord stock-news alert bot with % tracking.
   (alerts outside regular market hours are tracked from the next market open)
 - Every posted item has an "Ask AI" button for follow-up questions about that news
 - New items are analysed in parallel (WORKERS threads) and posted as soon as each one is done
-- Slash commands: /report (hit-rate and avg %), /recent (last alerts), /latency (publish -> post lag)
+- Market hours, holidays and early closes come from Alpaca's market clock/calendar
+- Optional AI paper trading on Alpaca (TRADING_ENABLED=true): strategies "news", "post_earnings",
+  "pre_earnings"; bracket orders with hard limits in code; every decision and trade stored in SQLite
+- Slash commands: /report (hit-rate and avg %), /recent (last alerts), /latency (publish -> post lag),
+  /portfolio, /pnl, /pause, /resume
 
 Run:  python bot.py
 """
 import os, re, json, time, sqlite3, html, asyncio, threading, calendar, math, statistics
 from concurrent.futures import ThreadPoolExecutor, wait
-from datetime import datetime, timedelta, timezone, time as dtime
+from datetime import date, datetime, timedelta, timezone, time as dtime
 from zoneinfo import ZoneInfo
 
 import requests, feedparser, yfinance as yf
@@ -25,6 +29,21 @@ from discord import app_commands
 from discord.ext import tasks
 from openai import OpenAI
 from dotenv import load_dotenv
+
+try:                                              # pip install alpaca-py  (market clock + paper trading)
+    from alpaca.trading.client import TradingClient
+    from alpaca.trading.requests import (MarketOrderRequest, TakeProfitRequest, StopLossRequest,
+                                         GetCalendarRequest, GetOrdersRequest, GetOrderByIdRequest)
+    from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, QueryOrderStatus, AssetClass
+    from alpaca.data.historical import StockHistoricalDataClient
+    from alpaca.data.requests import StockLatestTradeRequest
+    from alpaca.data.enums import DataFeed
+    from alpaca.common.exceptions import APIError
+    HAVE_ALPACA_PY = True
+except ImportError:
+    HAVE_ALPACA_PY = False
+    class APIError(Exception):
+        pass
 
 load_dotenv()
 
@@ -67,7 +86,32 @@ BENCH = "SPY"
 MAX_TRIES = 3                                     # LLM attempts per item before giving up
 
 ET = ZoneInfo("America/New_York")
-MARKET_OPEN, MARKET_CLOSE = dtime(9, 30), dtime(16, 0)   # NYSE holidays are not handled
+
+def _env_bool(name, default="false"):
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+# ---- paper trading (hard limits: enforced in code, the LLM cannot override them) ----
+TRADING_ENABLED = _env_bool("TRADING_ENABLED")
+MAX_USD_PER_TRADE = float(os.getenv("MAX_USD_PER_TRADE", "1000"))
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "5"))
+MAX_DAILY_LOSS_USD = float(os.getenv("MAX_DAILY_LOSS_USD", "300"))
+MAX_PRE_EARNINGS_POSITIONS = 2
+TRADE_LOOP_SEC = int(os.getenv("TRADE_LOOP_SECONDS", "60"))        # fills / exits / queue / pre-earnings
+QUEUE_WINDOW_MIN = 30                             # queued off-hours buys must run within 30 min of the open
+QUEUED_MAX_GAP_PCT = float(os.getenv("QUEUED_MAX_GAP_PCT", "10"))  # skip a queued buy that gapped up more
+PRE_EARNINGS_MINUTES_BEFORE_CLOSE = int(os.getenv("PRE_EARNINGS_MINUTES_BEFORE_CLOSE", "30"))
+PRE_EARNINGS_WINDOW_MIN = int(os.getenv("PRE_EARNINGS_WINDOW_MINUTES", "15"))  # after that: missed, skip
+PRE_EARNINGS_MAX_CANDIDATES = int(os.getenv("PRE_EARNINGS_MAX_CANDIDATES", "15"))  # LLM calls per day
+PRE_EARNINGS_WATCHLIST = [s.strip().upper() for s in os.getenv("PRE_EARNINGS_WATCHLIST", "").split(",") if s.strip()]
+FINNHUB_KEY = os.getenv("FINNHUB_KEY")
+# clamps for the LLM's bracket parameters
+TP_RANGE, SL_RANGE, HOLD_RANGE = (1.0, 50.0), (1.0, 25.0), (1, 30)
+
+# paper=True is hard-coded: this bot never talks to a live trading account
+alpaca = data_client = None
+if HAVE_ALPACA_PY and ALPACA_KEY_ID and ALPACA_SECRET:
+    alpaca = TradingClient(ALPACA_KEY_ID, ALPACA_SECRET, paper=True)       # paper-api.alpaca.markets
+    data_client = StockHistoricalDataClient(ALPACA_KEY_ID, ALPACA_SECRET)
 
 FEEDS = {
     "prnewswire": "https://www.prnewswire.com/rss/news-releases-list.rss",
@@ -89,10 +133,13 @@ PROMPT = """You screen corporate news for short-term US stock price catalysts.
 Read the item and answer ONLY with JSON:
 {"relevant": true | false, "tldr": "<1-2 plain sentences: what happened and why it matters>",
  "ticker": "<US ticker or null>", "event": "<short label, e.g. acquisition target, earnings beat, FDA approval, contract win>",
- "direction": "up" | "down" | "neutral", "confidence": <0..1>, "reason": "<one sentence>"}
+ "direction": "up" | "down" | "neutral", "confidence": <0..1>, "reason": "<one sentence>",
+ "earnings_beat": true | false}
 relevant = economy/markets/business news an investor would care about (earnings, deals, guidance, contracts,
 regulatory decisions, layoffs, financing, macro data). Not relevant: awards, webinars, conference appearances,
 product marketing fluff, law-firm "investigation" ads.
+earnings_beat = true only if this is the company's own quarterly/annual results release and it beat
+consensus estimates (EPS and/or revenue); otherwise false.
 Rules: ticker must be the company whose stock would move (for M&A: the target usually moves up).
 Use null ticker if not a US-listed company. Be conservative; routine PR = neutral."""
 
@@ -100,6 +147,18 @@ ANSWER_PROMPT = """You are a markets assistant in a Discord server. People ask f
 the news item below. Ground your answer in the item text. You may add general finance/market knowledge,
 but say clearly when something is not stated in the item or when you are unsure, and never invent figures.
 Keep answers under 180 words, plain text. Don't tell people to buy or sell."""
+
+TRADE_PROMPT = f"""You manage a small PAPER stock-trading account (long only, no margin, no options) and decide
+whether to open a position right now. Answer ONLY with JSON:
+{{"action": "buy" | "skip", "usd": <dollars to invest>, "take_profit_pct": <% above entry>,
+ "stop_loss_pct": <% below entry>, "max_hold_days": <whole days>, "reason": "<1-2 sentences>"}}
+Hard limits are enforced in code and you cannot exceed them: max ${MAX_USD_PER_TRADE:.0f} per trade,
+max {MAX_OPEN_POSITIONS} open positions, one position per ticker, max {MAX_PRE_EARNINGS_POSITIONS} pre-earnings positions,
+no new trades after a ${MAX_DAILY_LOSS_USD:.0f} daily loss. take_profit_pct {TP_RANGE[0]:g}-{TP_RANGE[1]:g},
+stop_loss_pct {SL_RANGE[0]:g}-{SL_RANGE[1]:g}, max_hold_days {HOLD_RANGE[0]}-{HOLD_RANGE[1]}.
+Every buy is a bracket order: market buy + take-profit limit + stop-loss at your percentages.
+Skip when the news is likely already priced in, the stock is illiquid or a penny stock, the edge is unclear,
+or the risk/reward is poor. Size down when less sure. Skipping is a perfectly good answer."""
 
 # ---------------- db (shared between threads) ----------------
 db = sqlite3.connect(os.getenv("DB_PATH", "bot.db"), check_same_thread=False)
@@ -125,6 +184,24 @@ with lock:
     -- when each source delivered each story
     CREATE TABLE IF NOT EXISTS arrivals (
       story_id INTEGER, source TEXT, arrival_ts REAL, pub_ts REAL, PRIMARY KEY (story_id, source));
+    -- paper trading
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+    -- every trade decision, including skips. status: skipped | queued | approved | executed | blocked |
+    -- expired | error
+    CREATE TABLE IF NOT EXISTS decisions (
+      id INTEGER PRIMARY KEY, ts REAL, strategy TEXT, ticker TEXT, alert_id INTEGER, item_id INTEGER,
+      action TEXT, usd REAL, take_profit_pct REAL, stop_loss_pct REAL, max_hold_days INTEGER, reason TEXT,
+      price REAL, status TEXT, note TEXT, execute_after REAL);
+    -- status: pending (order sent) | open (filled) | closing (max-hold sell sent) | closed | cancelled
+    CREATE TABLE IF NOT EXISTS trades (
+      id INTEGER PRIMARY KEY, decision_id INTEGER, strategy TEXT, ticker TEXT, qty REAL, order_id TEXT,
+      status TEXT, submitted_ts REAL, entry_ts REAL, entry_price REAL, tp_price REAL, sl_price REAL,
+      max_hold_days INTEGER, exit_order_id TEXT, exit_ts REAL, exit_price REAL, exit_reason TEXT,
+      pnl REAL, pnl_pct REAL, spy_entry REAL, spy_exit REAL, reason TEXT);
+    -- pre-earnings candidates. status: pending | skipped | bought | missed | blocked | error
+    CREATE TABLE IF NOT EXISTS earnings (
+      symbol TEXT, report_date TEXT, timing TEXT, buy_day TEXT, eps_estimate REAL, revenue_estimate REAL,
+      source TEXT, status TEXT, reason TEXT, fetched_day TEXT, PRIMARY KEY (symbol, report_date));
     """)
     # migrate older databases
     # alerts.session: regular | pre | post | closed;  base_ts: time % tracking starts;  p_prev: last price at alert
@@ -229,30 +306,123 @@ def to_float(x):
     except (TypeError, ValueError):
         return 0.0
 
-def market_session(ts):
+# ---------------- market clock & calendar (Alpaca) ----------------
+_mkt_lock = threading.Lock()
+_clock = {"at": 0.0, "val": None}
+_cal = {"day": None, "val": None, "tried": 0.0}
+_mkt_warned = [0.0]
+
+def _warn_market(msg):
+    if time.time() - _mkt_warned[0] > 600:
+        _mkt_warned[0] = time.time()
+        print(f"WARNING Alpaca market clock/calendar unreachable: {msg} — NO TRADING until it is; "
+              "% tracking falls back to 9:30-16:00 ET weekdays")
+
+def _epoch(v, day=None):
+    """Alpaca datetime / 'HH:MM' string (with its calendar day) -> UTC epoch. Naive times are ET."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        v = datetime.combine(day, dtime.fromisoformat(v)) if len(v) <= 8 and day else datetime.fromisoformat(v)
+    elif isinstance(v, dtime):
+        v = datetime.combine(day, v)
+    if v.tzinfo is None:
+        v = v.replace(tzinfo=ET)
+    return v.timestamp()
+
+def market_clock(max_age=60):
+    """{'is_open', 'next_open', 'next_close'} (epochs) from Alpaca /v2/clock, cached max_age seconds.
+    None if Alpaca isn't configured or can't be reached."""
+    if alpaca is None:
+        return None
+    with _mkt_lock:
+        val, at = _clock["val"], _clock["at"]
+        if time.time() - at < (max_age if val else min(max_age, 15)):
+            return val
+        try:
+            c = alpaca.get_clock()
+            val = {"is_open": bool(c.is_open), "next_open": _epoch(c.next_open),
+                   "next_close": _epoch(c.next_close)}
+        except Exception as e:
+            _warn_market(f"clock: {e!r}")
+            val = None
+        _clock.update(val=val, at=time.time())
+        return val
+
+def is_open_now(clock):
+    return bool(clock and clock["is_open"] and time.time() < clock["next_close"])
+
+def trading_calendar():
+    """{date: (open_ts, close_ts)} from Alpaca /v2/calendar for ~1 week back to ~2 weeks ahead
+    (real hours: holidays and early closes included). Refreshed daily. None if unavailable."""
+    if alpaca is None:
+        return None
+    today = datetime.fromtimestamp(time.time(), ET).date()
+    with _mkt_lock:
+        if _cal["day"] != today and time.time() - _cal["tried"] > 300:
+            _cal["tried"] = time.time()
+            try:
+                days = alpaca.get_calendar(GetCalendarRequest(start=today - timedelta(days=7),
+                                                              end=today + timedelta(days=14)))
+                val = {}
+                for d in days:
+                    day = d.date if isinstance(d.date, date) else date.fromisoformat(str(d.date))
+                    val[day] = (_epoch(d.open, day), _epoch(d.close, day))
+                _cal.update(val=val, day=today)
+            except Exception as e:
+                _warn_market(f"calendar: {e!r}")
+        return _cal["val"]                # may be yesterday's copy if today's refresh failed
+
+def prev_trading_day(d):
+    cal = trading_calendar() or {}
+    earlier = [x for x in cal if x < d]
+    return max(earlier) if earlier else None
+
+# fallback ONLY for % tracking when Alpaca is unreachable — never used for orders
+_FALLBACK_OPEN, _FALLBACK_CLOSE = dtime(9, 30), dtime(16, 0)
+
+def _fallback_session(ts):
     d = datetime.fromtimestamp(ts, ET)
     if d.weekday() >= 5:
         return "closed"
-    if d.time() < MARKET_OPEN:
+    if d.time() < _FALLBACK_OPEN:
         return "pre"
-    return "regular" if d.time() < MARKET_CLOSE else "post"
+    return "regular" if d.time() < _FALLBACK_CLOSE else "post"
 
-def next_open(ts):
+def _fallback_next_open(ts):
     d = datetime.fromtimestamp(ts, ET)
     day = d.date()
-    if d.weekday() >= 5 or d.time() >= MARKET_OPEN:
+    if d.weekday() >= 5 or d.time() >= _FALLBACK_OPEN:
         day += timedelta(days=1)
     while day.weekday() >= 5:
         day += timedelta(days=1)
-    return datetime.combine(day, MARKET_OPEN, ET).timestamp()
+    return datetime.combine(day, _FALLBACK_OPEN, ET).timestamp()
+
+def market_session(ts):
+    """regular | pre | post | closed, from Alpaca's calendar (fallback: fixed hours)."""
+    cal = trading_calendar()
+    d = datetime.fromtimestamp(ts, ET).date()
+    if not cal or not (min(cal) <= d <= max(cal)):
+        return _fallback_session(ts)
+    if d not in cal:
+        return "closed"                   # weekend or holiday
+    o, c = cal[d]
+    if ts < o:
+        return "pre"
+    return "regular" if ts < c else "post"
+
+def next_open(ts):
+    cal = trading_calendar()
+    later = [o for o, _ in (cal or {}).values() if o > ts]
+    return min(later) if later else _fallback_next_open(ts)
 
 def chat(messages, max_tokens):
     kw = {} if REASONING == "off" else {"reasoning_effort": REASONING}
     r = llm.chat.completions.create(model=MODEL, messages=messages, max_completion_tokens=max_tokens, **kw)
     return r.choices[0].message.content or ""
 
-def extract_json(s):
-    """First JSON object in s that looks like a classification (tolerates extra text/braces)."""
+def extract_json(s, keys=("direction", "relevant")):
+    """First JSON object in s containing one of `keys` (tolerates extra text/braces)."""
     dec = json.JSONDecoder()
     for i, ch in enumerate(s):
         if ch != "{":
@@ -261,7 +431,7 @@ def extract_json(s):
             obj, _ = dec.raw_decode(s, i)
         except ValueError:
             continue
-        if isinstance(obj, dict) and ("direction" in obj or "relevant" in obj):
+        if isinstance(obj, dict) and any(k in obj for k in keys):
             return obj
     return None
 
@@ -371,11 +541,14 @@ def process(src, title, summary, link, hint, pub_ts):
             else:                         # stale quote now; base price is taken at the next open
                 p0, b0, base_ts, p_prev = None, None, next_open(now), last
             item_id = save_item(src, title, link, tic, text, c, pub_ts)
-            q("INSERT INTO alerts (ts,source,title,link,ticker,event,confidence,notified,p0,b0,"
-              "session,base_ts,p_prev,item_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-              (now, src, title, link, tic, event, conf, int(notify), p0, b0, session, base_ts, p_prev, item_id),
-              commit=True)
+            alert_id = q_insert("INSERT INTO alerts (ts,source,title,link,ticker,event,confidence,notified,p0,b0,"
+                                "session,base_ts,p_prev,item_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (now, src, title, link, tic, event, conf, int(notify), p0, b0, session,
+                                 base_ts, p_prev, item_id))
             print(f"{'ALERT' if notify else 'track'} {tic} {conf:.2f} [{session}] {title[:80]}")
+            if notify and TRADING_ENABLED and alpaca is not None:
+                # separate pool task, so the trade decision never delays the alert post
+                executor.submit(trade_on_alert, alert_id, item_id, tic, c).add_done_callback(_log_worker_error)
             if notify:
                 emb = discord.Embed(title=f"📈 {tic} — {event}"[:256], url=link or None,
                                     description=f"**{title[:240]}**\n{tldr}\n*Why bullish:* "
@@ -586,6 +759,625 @@ async def alpaca_news():
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, 300)
 
+# ---------------- paper trading (Alpaca) ----------------
+trade_lock = threading.RLock()          # limit checks + order placement happen one at a time
+bot_loop = None                         # set in on_ready; lets threads post to Discord
+OPEN_STATUSES = "('pending','open','closing')"
+EXIT_LABELS = {"take_profit": "take-profit hit", "stop_loss": "stop-loss hit",
+               "max_hold": "max hold time reached", "external": "closed outside the bot"}
+
+def setting(key, default=None):
+    rows = q("SELECT value FROM settings WHERE key=?", (key,))
+    return rows[0][0] if rows else default
+
+def set_setting(key, value):
+    q("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, str(value)), commit=True)
+
+def et_today():
+    return datetime.fromtimestamp(time.time(), ET).date()
+
+def fnum(x):
+    try:
+        v = float(x)
+        return None if math.isnan(v) else v
+    except (TypeError, ValueError):
+        return None
+
+def ev(x):
+    """Enum or string -> lowercase string, e.g. OrderStatus.FILLED -> 'filled'."""
+    return str(getattr(x, "value", x) or "").lower()
+
+def yf_symbol(sym):                     # Alpaca 'BRK.B' -> yfinance 'BRK-B'
+    return sym.replace(".", "-")
+
+def round_px(p):                        # Alpaca rejects sub-penny prices >= $1
+    return round(p, 2) if p >= 1 else round(p, 4)
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+def post(lines):
+    """Post text to the alerts channel from any thread (split into <2000-char messages)."""
+    chunks, cur = [], ""
+    for ln in ([lines] if isinstance(lines, str) else lines):
+        ln = ln[:1900]
+        if cur and len(cur) + len(ln) + 1 > 1900:
+            chunks.append(cur); cur = ""
+        cur = f"{cur}\n{ln}" if cur else ln
+    if cur:
+        chunks.append(cur)
+    if bot_loop is None or not chunks:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(send_posts([(CHANNEL_ID, c, None) for c in chunks]),
+                                         bot_loop).result(timeout=60)
+    except Exception as e:
+        print(f"[trade] discord post error: {e!r}")
+
+def latest_price(sym):
+    """Latest trade from Alpaca (IEX feed works on the free plan); yfinance as fallback."""
+    if data_client is not None:
+        try:
+            t = data_client.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols=sym, feed=DataFeed.IEX))
+            p = fnum(t[sym].price)
+            if p:
+                return p
+        except Exception as e:
+            print(f"[trade] Alpaca price for {sym} failed ({e!r}), using yfinance")
+    return price(yf_symbol(sym))
+
+def account_snapshot():
+    a = alpaca.get_account()
+    cash = fnum(a.cash) or 0.0
+    nmbp = fnum(getattr(a, "non_marginable_buying_power", None))
+    equity, last_eq = fnum(a.equity) or 0.0, fnum(a.last_equity) or 0.0
+    return {"cash": cash,
+            "available": min(cash, nmbp) if nmbp is not None else cash,      # no margin: cash only
+            "equity": equity, "day_pl": equity - last_eq,
+            "blocked": bool(getattr(a, "trading_blocked", False) or getattr(a, "account_blocked", False)),
+            "positions": [{"symbol": p.symbol, "qty": fnum(p.qty) or 0, "entry": fnum(p.avg_entry_price) or 0,
+                           "price": fnum(p.current_price) or 0, "upl": fnum(p.unrealized_pl) or 0,
+                           "uplpc": (fnum(p.unrealized_plpc) or 0) * 100} for p in alpaca.get_all_positions()]}
+
+def open_trade_rows():
+    return q(f"SELECT ticker, strategy FROM trades WHERE status IN {OPEN_STATUSES}")
+
+def halted_today():
+    return setting("halted_day") == et_today().isoformat()
+
+def check_daily_loss(snap):
+    """Once today's account P&L reaches -MAX_DAILY_LOSS_USD, no new trades for the rest of the day."""
+    if not halted_today() and snap["day_pl"] <= -MAX_DAILY_LOSS_USD:
+        set_setting("halted_day", et_today().isoformat())
+        msg = (f"🛑 Daily loss limit hit (today {snap['day_pl']:+,.2f} USD, limit -{MAX_DAILY_LOSS_USD:,.0f}). "
+               "No new trades until the next trading day; open positions keep their exits.")
+        print(f"[trade] {msg}")
+        post(msg)
+    return halted_today()
+
+def trading_state():
+    if not TRADING_ENABLED:
+        return "disabled (TRADING_ENABLED=false)"
+    if alpaca is None:
+        return "unavailable (Alpaca not configured)"
+    if setting("paused") == "1":
+        return "paused (/resume to allow new trades)"
+    if halted_today():
+        return "halted for today (daily loss limit)"
+    return "on"
+
+def enforce_limits(strategy, sym, usd, px, snap):
+    """Hard limits the LLM can't override. Returns (qty, None) or (0, reason)."""
+    state = trading_state()
+    if state != "on":
+        return 0, f"trading {state}"
+    if snap["blocked"]:
+        return 0, "Alpaca account is blocked from trading"
+    if check_daily_loss(snap):
+        return 0, "daily loss limit reached"
+    held = {p["symbol"] for p in snap["positions"]}
+    rows = open_trade_rows()
+    mine = {t for t, _ in rows}
+    if sym in held or sym in mine:
+        return 0, f"already holding/buying {sym} (max one position per ticker)"
+    if alpaca.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym])):
+        return 0, f"there is already an open order for {sym}"
+    if len(held | mine) >= MAX_OPEN_POSITIONS:
+        return 0, f"max open positions ({MAX_OPEN_POSITIONS}) reached"
+    if strategy == "pre_earnings" and sum(s == "pre_earnings" for _, s in rows) >= MAX_PRE_EARNINGS_POSITIONS:
+        return 0, f"max {MAX_PRE_EARNINGS_POSITIONS} pre-earnings positions reached"
+    asset = alpaca.get_asset(sym)
+    if ev(asset.asset_class) != "us_equity" or not asset.tradable:      # stocks only: no options/crypto
+        return 0, f"{sym} is not a tradable US stock"
+    usd = min(usd or 0, MAX_USD_PER_TRADE, snap["available"])
+    qty = math.floor(usd / px) if px > 0 else 0                          # whole shares (bracket orders)
+    if qty < 1:
+        return 0, f"${usd:,.0f} buys less than one share at {px:.2f}"
+    return qty, None
+
+def normalize_decision(d):
+    return {"action": "buy" if str(d.get("action", "")).strip().lower() == "buy" else "skip",
+            "usd": max(0.0, to_float(d.get("usd"))),
+            "tp": clamp(to_float(d.get("take_profit_pct")) or 5.0, *TP_RANGE),
+            "sl": clamp(to_float(d.get("stop_loss_pct")) or 3.0, *SL_RANGE),
+            "days": int(clamp(round(to_float(d.get("max_hold_days")) or 3), *HOLD_RANGE)),
+            "reason": str(d.get("reason") or "").strip()[:500] or "(no reason given)"}
+
+def ask_trade(strategy, sym, px, context, snap):
+    pos = "\n".join(f"  {p['symbol']}: {p['qty']:g} sh, entry {p['entry']:.2f}, now {p['price']:.2f} "
+                    f"({p['uplpc']:+.1f}%)" for p in snap["positions"]) or "  none"
+    user = (f"STRATEGY: {strategy}\nTICKER: {sym}\nCURRENT PRICE: {px:.2f}\n\n{context}\n\n"
+            f"ACCOUNT: ${snap['available']:,.2f} cash available (no margin), equity ${snap['equity']:,.2f}, "
+            f"today's P&L {snap['day_pl']:+,.2f} USD\nOPEN POSITIONS:\n{pos}")
+    out = chat([{"role": "system", "content": TRADE_PROMPT}, {"role": "user", "content": user[:9000]}], 4096)
+    d = extract_json(out, keys=("action",))
+    if not d:
+        raise ValueError("LLM returned no usable trade JSON")
+    return normalize_decision(d)
+
+def log_decision(strategy, ticker, status, note=None, dec=None, px=None, alert_id=None, item_id=None,
+                 execute_after=None):
+    d = dec or {}
+    did = q_insert("INSERT INTO decisions (ts,strategy,ticker,alert_id,item_id,action,usd,take_profit_pct,"
+                   "stop_loss_pct,max_hold_days,reason,price,status,note,execute_after) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (time.time(), strategy, ticker, alert_id, item_id, d.get("action"), d.get("usd"), d.get("tp"),
+                    d.get("sl"), d.get("days"), d.get("reason"), px, status, note, execute_after))
+    print(f"[trade] decision #{did} {strategy:<13} {ticker:<6} {status}: {note or d.get('reason') or ''}"[:220])
+    return did
+
+def finish_decision(did, status, note=None):
+    q("UPDATE decisions SET status=?, note=? WHERE id=?", (status, note, did), commit=True)
+    print(f"[trade] decision #{did} -> {status}{': ' + note if note else ''}"[:220])
+
+def trade_on_alert(alert_id, item_id, tic, c):
+    """Pool task after a notified bullish alert: ask the LLM for a trade, then place or queue it."""
+    strategy = "post_earnings" if str(c.get("earnings_beat")).lower() == "true" else "news"
+    sym = tic.replace("-", ".")
+    base = {"alert_id": alert_id, "item_id": item_id}
+    try:
+        state = trading_state()
+        if state != "on":
+            log_decision(strategy, sym, "skipped", note=f"trading {state}", **base); return
+        clock = market_clock()
+        if clock is None:
+            log_decision(strategy, sym, "skipped", note="Alpaca market clock unreachable — not trading", **base)
+            return
+        snap = account_snapshot()
+        if check_daily_loss(snap):
+            log_decision(strategy, sym, "skipped", note="daily loss limit reached", **base); return
+        px = latest_price(sym)
+        if not px:
+            log_decision(strategy, sym, "skipped", note="no price", **base); return
+        row = q("SELECT text, analysis FROM items WHERE id=?", (item_id,))
+        ctx = f"NEWS ITEM:\n{row[0][0]}\nNEWS CLASSIFICATION: {row[0][1]}" if row else f"NEWS: {json.dumps(c)}"
+        dec = ask_trade(strategy, sym, px, ctx, snap)
+        if dec["action"] != "buy":
+            log_decision(strategy, sym, "skipped", note="LLM: skip", dec=dec, px=px, **base)
+            post(f"🤖 No trade on **{sym}** ({strategy}): {dec['reason']}")
+            return
+        if is_open_now(clock):
+            execute_decision(log_decision(strategy, sym, "approved", dec=dec, px=px, **base))
+        else:                             # off-hours: decided now, executed at the next open
+            log_decision(strategy, sym, "queued", dec=dec, px=px, execute_after=clock["next_open"], **base)
+            when = datetime.fromtimestamp(clock["next_open"], ET).strftime("%a %H:%M ET")
+            post(f"⏳ Queued **BUY {sym}** (~${min(dec['usd'], MAX_USD_PER_TRADE):,.0f}, {strategy}) for the next "
+                 f"open ({when}):\n> {dec['reason']}")
+    except Exception as e:
+        print(f"[trade] {sym}: error {e!r}")
+        log_decision(strategy, sym, "error", note=repr(e)[:300], **base)
+
+def execute_decision(did, gap_check=False):
+    """Fresh clock check + hard limits, then the bracket order. Returns (status, note)."""
+    strategy, sym, usd, tp, sl, days, reason, dpx = q(
+        "SELECT strategy, ticker, usd, take_profit_pct, stop_loss_pct, max_hold_days, reason, price "
+        "FROM decisions WHERE id=?", (did,))[0]
+    with trade_lock:
+        try:
+            clock = market_clock(max_age=0)          # never send an order without a fresh "open" from Alpaca
+            if not is_open_now(clock):
+                why = "market is closed (Alpaca clock)" if clock else "Alpaca clock unreachable"
+                if strategy == "pre_earnings":       # pre-earnings is never moved to the next open
+                    finish_decision(did, "skipped", why)
+                    return "skipped", why
+                q("UPDATE decisions SET status='queued', execute_after=COALESCE(?, execute_after, ?) WHERE id=?",
+                  (clock["next_open"] if clock else None, time.time(), did), commit=True)
+                print(f"[trade] decision #{did} {sym}: {why} — order not sent, stays queued")
+                return "queued", why
+            snap = account_snapshot()
+            px = latest_price(sym)
+            if not px:
+                finish_decision(did, "skipped", "no price")
+                return "skipped", "no price"
+            if gap_check and dpx and px > dpx * (1 + QUEUED_MAX_GAP_PCT / 100):
+                why = (f"price {px:.2f} is {(px / dpx - 1) * 100:+.1f}% above {dpx:.2f} at decision time "
+                       f"(limit {QUEUED_MAX_GAP_PCT:g}%)")
+                finish_decision(did, "skipped", why)
+                post(f"⏭️ Skipped queued buy **{sym}**: {why}")
+                return "skipped", why
+            qty, why = enforce_limits(strategy, sym, usd, px, snap)
+            if why:
+                finish_decision(did, "blocked", why)
+                if strategy != "pre_earnings":       # pre-earnings posts its own daily summary
+                    post(f"⛔ Not buying **{sym}** ({strategy}): {why}")
+                return "blocked", why
+            tp_px, sl_px = round_px(px * (1 + tp / 100)), round_px(px * (1 - sl / 100))
+            order = alpaca.submit_order(order_data=MarketOrderRequest(
+                symbol=sym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.GTC,
+                order_class=OrderClass.BRACKET, take_profit=TakeProfitRequest(limit_price=tp_px),
+                stop_loss=StopLossRequest(stop_price=sl_px)))
+            q_insert("INSERT INTO trades (decision_id,strategy,ticker,qty,order_id,status,submitted_ts,tp_price,"
+                     "sl_price,max_hold_days,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     (did, strategy, sym, qty, str(order.id), "pending", time.time(), tp_px, sl_px, days, reason))
+            note = f"bracket buy {qty} @ ~{px:.2f} (TP {tp_px}, SL {sl_px}), order {order.id}"
+            finish_decision(did, "executed", note)
+            post(f"🟢 **BUY {qty} {sym}** @ ~{px:.2f} (≈${qty * px:,.0f}) · strategy **{strategy}** · "
+                 f"TP {tp_px:.2f} (+{tp:g}%) / SL {sl_px:.2f} (−{sl:g}%) · max {days}d\n> {reason}")
+            return "executed", f"bought {qty} @ ~{px:.2f}"
+        except APIError as e:
+            why = f"Alpaca error: {e}"
+        except Exception as e:
+            why = f"error: {e!r}"
+        finish_decision(did, "error", why[:300])
+        post(f"⚠️ Order for **{sym}** ({strategy}) failed: {why[:300]}")
+        return "error", why
+
+def run_queued():
+    """At the open: execute buys that were decided off-hours (within QUEUE_WINDOW_MIN of the open)."""
+    now = time.time()
+    for did, ea, sym in q("SELECT id, execute_after, ticker FROM decisions WHERE status='queued' "
+                          "AND execute_after <= ?", (now,)):
+        if now > ea + QUEUE_WINDOW_MIN * 60:
+            why = f"not executed within {QUEUE_WINDOW_MIN} min of the open (bot down or error)"
+            finish_decision(did, "expired", why)
+            post(f"⌛ Queued buy **{sym}** expired: {why}")
+            continue
+        execute_decision(did, gap_check=True)
+
+def close_trade(tid, exit_px, exit_ts, why):
+    strategy, sym, qty, entry, entry_ts = q("SELECT strategy, ticker, qty, entry_price, entry_ts FROM trades "
+                                            "WHERE id=?", (tid,))[0]
+    exit_px = exit_px or latest_price(sym) or entry
+    entry = entry or exit_px
+    exit_ts = exit_ts or time.time()
+    pnl, pct = (exit_px - entry) * qty, (exit_px / entry - 1) * 100
+    q("UPDATE trades SET status='closed', exit_ts=?, exit_price=?, exit_reason=?, pnl=?, pnl_pct=?, spy_exit=? "
+      "WHERE id=?", (exit_ts, exit_px, why, pnl, pct, price(BENCH), tid), commit=True)
+    held = (exit_ts - entry_ts) / 3600 if entry_ts else 0
+    held_s = f"{held:.1f}h" if held < 48 else f"{held / 24:.1f}d"
+    print(f"[trade] closed #{tid} {sym}: {EXIT_LABELS.get(why, why)}, {pnl:+.2f} USD ({pct:+.2f}%)")
+    post(f"{'🟢' if pnl >= 0 else '🔴'} **SELL {qty:g} {sym}** @ {exit_px:.2f} — {EXIT_LABELS.get(why, why)} · "
+         f"P&L **{pnl:+,.2f} USD ({pct:+.2f}%)** · strategy **{strategy}** · held {held_s}")
+
+def sync_trades():
+    """Record buy fills and exits (take-profit / stop-loss legs, max-hold sells)."""
+    rows = q(f"SELECT id, ticker, order_id, status, qty, exit_order_id FROM trades WHERE status IN {OPEN_STATUSES}")
+    if not rows:
+        return
+    held = {p.symbol for p in alpaca.get_all_positions()}
+    for tid, sym, oid, status, qty, exit_oid in rows:
+        try:
+            o = alpaca.get_order_by_id(oid, filter=GetOrderByIdRequest(nested=True))
+            st = ev(o.status)
+            if status == "pending":
+                if st == "filled":
+                    entry, qty = fnum(o.filled_avg_price), fnum(o.filled_qty) or qty
+                    q("UPDATE trades SET status='open', entry_ts=?, entry_price=?, qty=?, spy_entry=? WHERE id=?",
+                      (_epoch(o.filled_at) or time.time(), entry, qty, price(BENCH), tid), commit=True)
+                    print(f"[trade] filled: bought {qty:g} {sym} @ {entry:.2f} (trade #{tid})")
+                elif st in ("canceled", "expired", "rejected"):
+                    q("UPDATE trades SET status='cancelled', exit_reason=? WHERE id=?", (f"buy order {st}", tid),
+                      commit=True)
+                    print(f"[trade] buy order for {sym} {st} (trade #{tid})")
+                    post(f"❌ Buy order for **{sym}** was {st} — no position opened.")
+                continue                  # exits are checked from the next tick on
+            exit_o, why = None, None
+            for leg in (o.legs or []):
+                if ev(leg.status) == "filled":
+                    kind = ev(getattr(leg, "order_type", None) or getattr(leg, "type", None))
+                    exit_o, why = leg, ("take_profit" if kind == "limit" else "stop_loss")
+            if exit_o is None and exit_oid:
+                eo = alpaca.get_order_by_id(exit_oid)
+                if ev(eo.status) == "filled":
+                    exit_o, why = eo, "max_hold"
+            if exit_o is not None:
+                close_trade(tid, fnum(exit_o.filled_avg_price), _epoch(exit_o.filled_at), why)
+            elif sym not in held:
+                close_trade(tid, None, None, "external")
+        except APIError as e:
+            print(f"[trade] sync {sym}: Alpaca error {e}")
+        except Exception as e:
+            print(f"[trade] sync {sym}: {e!r}")
+
+def _open_orders(sym):
+    return alpaca.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym]))
+
+def close_expired():
+    """Market-sell positions held longer than their max_hold_days."""
+    now = time.time()
+    for tid, sym, entry_ts, days in q("SELECT id, ticker, entry_ts, max_hold_days FROM trades "
+                                      "WHERE status='open' AND entry_ts IS NOT NULL"):
+        if now < entry_ts + (days or 1) * 86400:
+            continue
+        with trade_lock:
+            try:
+                if not is_open_now(market_clock(max_age=0)):
+                    return
+                for o in _open_orders(sym):   # the take-profit/stop legs reserve the shares: cancel first
+                    try:
+                        alpaca.cancel_order_by_id(o.id)
+                    except APIError:
+                        pass                  # the other bracket leg is cancelled with it
+                for _ in range(10):
+                    if not _open_orders(sym):
+                        break
+                    time.sleep(0.5)
+                o = alpaca.close_position(sym)
+                q("UPDATE trades SET status='closing', exit_order_id=? WHERE id=?", (str(o.id), tid), commit=True)
+                print(f"[trade] max hold ({days}d) reached for {sym}: market sell sent (order {o.id})")
+            except APIError as e:
+                print(f"[trade] max-hold sell for {sym} failed, retrying next tick: {e}")
+
+# ---- pre-earnings ----
+def _finnhub(path, **params):
+    r = requests.get(f"https://finnhub.io/api/v1/{path}", params={**params, "token": FINNHUB_KEY}, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+def earnings_calendar(start, end):
+    """Reports between start and end: [{symbol, date, timing, eps_est, rev_est, source}].
+    None if no data source is configured."""
+    if FINNHUB_KEY:
+        out = []
+        for e in _finnhub("calendar/earnings", **{"from": start.isoformat(), "to": end.isoformat()}).get(
+                "earningsCalendar") or []:
+            sym = str(e.get("symbol") or "").upper()
+            if not re.fullmatch(r"[A-Z]{1,5}", sym):
+                continue                  # US common stock symbols only
+            if PRE_EARNINGS_WATCHLIST and sym not in PRE_EARNINGS_WATCHLIST:
+                continue
+            out.append({"symbol": sym, "date": e.get("date"), "timing": str(e.get("hour") or "").lower(),
+                        "eps_est": fnum(e.get("epsEstimate")), "rev_est": fnum(e.get("revenueEstimate")),
+                        "source": "finnhub"})
+        return out
+    if PRE_EARNINGS_WATCHLIST:            # yfinance: per ticker; timing from the report time vs real hours
+        cal, out = trading_calendar() or {}, []
+        for sym in PRE_EARNINGS_WATCHLIST:
+            try:
+                df = yf.Ticker(yf_symbol(sym)).get_earnings_dates(limit=8)
+            except Exception as e:
+                print(f"[pre-earnings] yfinance earnings dates for {sym} failed: {e!r}"); continue
+            for ts_, row in (df.iterrows() if df is not None else []):
+                t = ts_.to_pydatetime()
+                t = t.astimezone(ET) if t.tzinfo else t.replace(tzinfo=ET)
+                if not (start <= t.date() <= end):
+                    continue
+                hours = cal.get(t.date())
+                if not hours or t.time() == dtime(0, 0):
+                    timing = "unknown"
+                elif t.timestamp() < hours[0]:
+                    timing = "bmo"
+                elif t.timestamp() >= hours[1]:
+                    timing = "amc"
+                else:
+                    timing = "during market hours"
+                out.append({"symbol": sym, "date": t.date().isoformat(), "timing": timing,
+                            "eps_est": fnum(row.get("EPS Estimate")), "rev_est": None, "source": "yfinance"})
+        return out
+    return None
+
+def surprise_history(sym):
+    try:
+        if FINNHUB_KEY:
+            return [f"{r.get('period')}: EPS {r.get('actual')} vs est {r.get('estimate')} "
+                    f"(surprise {fnum(r.get('surprisePercent')) or 0:+.1f}%)" for r in _finnhub("stock/earnings", symbol=sym)[:4]]
+        out = []
+        for ts_, row in yf.Ticker(yf_symbol(sym)).get_earnings_dates(limit=12).iterrows():
+            act = fnum(row.get("Reported EPS"))
+            if act is not None:
+                out.append(f"{ts_.date()}: EPS {act} vs est {fnum(row.get('EPS Estimate'))} "
+                           f"(surprise {fnum(row.get('Surprise(%)')) or 0:+.1f}%)")
+        return out[:4]
+    except Exception as e:
+        return [f"(history unavailable: {e!r})"]
+
+def fetch_earnings():
+    """Once per weekday: reports for today + the next 2 trading days, each with its buy day
+    (AMC on D -> D; BMO on D -> previous trading day), from Alpaca's calendar."""
+    today = et_today()
+    if today.weekday() >= 5 or setting("earnings_fetched") == today.isoformat():
+        return
+    cal = trading_calendar()
+    if not cal:
+        return                            # can't time anything without Alpaca's calendar; retry next tick
+    days = sorted(d for d in cal if d >= today)[:3]
+    if not days:
+        return
+    try:
+        rows = earnings_calendar(days[0], days[-1])
+    except Exception as e:
+        print(f"[pre-earnings] earnings calendar fetch failed, retrying next tick: {e!r}"); return
+    set_setting("earnings_fetched", today.isoformat())
+    if rows is None:
+        print("[pre-earnings] off: set FINNHUB_KEY (whole market) or PRE_EARNINGS_WATCHLIST (yfinance)")
+        return
+    counts = {}
+    for r in rows:
+        try:
+            rdate = date.fromisoformat(str(r["date"]))
+        except ValueError:
+            continue
+        buy_day = (rdate if rdate in cal else None) if r["timing"] == "amc" else \
+                  prev_trading_day(rdate) if r["timing"] == "bmo" else None
+        if r["timing"] not in ("amc", "bmo"):
+            status, reason = "skipped", f"report timing unknown ({r['timing'] or 'not given'})"
+        elif buy_day is None:
+            status, reason = "skipped", "no trading day found to buy before the report"
+        elif buy_day < today:
+            status, reason = "missed", "buy day already passed"
+        else:
+            status, reason = "pending", None
+        q("INSERT OR IGNORE INTO earnings VALUES (?,?,?,?,?,?,?,?,?,?)",
+          (r["symbol"], rdate.isoformat(), r["timing"], buy_day.isoformat() if buy_day else None,
+           r["eps_est"], r["rev_est"], r["source"], status, reason, today.isoformat()), commit=True)
+        counts[status] = counts.get(status, 0) + 1
+    print(f"[pre-earnings] calendar {days[0]}..{days[-1]}: {len(rows)} report(s) {counts}")
+
+def pre_earnings_tick():
+    """Buy window = PRE_EARNINGS_MINUTES_BEFORE_CLOSE before today's real close (Alpaca calendar),
+    for PRE_EARNINGS_WINDOW_MIN. Missed window -> skip. Never outside regular hours, never queued."""
+    fetch_earnings()
+    today = et_today()
+    cal = trading_calendar()
+    if not cal or today not in cal:
+        return
+    close_ts = cal[today][1]
+    buy_ts = close_ts - PRE_EARNINGS_MINUTES_BEFORE_CLOSE * 60
+    end_ts = min(buy_ts + PRE_EARNINGS_WINDOW_MIN * 60, close_ts - 60)
+    now = time.time()
+    if now < buy_ts:
+        return
+    due = q("SELECT symbol, report_date, timing, eps_estimate, revenue_estimate FROM earnings "
+            "WHERE buy_day=? AND status='pending' ORDER BY COALESCE(revenue_estimate, 0) DESC", (today.isoformat(),))
+    if not due:
+        return
+    hhmm = lambda ts: datetime.fromtimestamp(ts, ET).strftime("%H:%M")
+    window = f"{hhmm(buy_ts)}–{hhmm(end_ts)} ET"
+
+    def mark(sym, rdate, status, reason):
+        q("UPDATE earnings SET status=?, reason=? WHERE symbol=? AND report_date=?",
+          (status, (reason or "")[:300], sym, rdate), commit=True)
+
+    if now > end_ts:
+        for sym, rdate, *_ in due:
+            mark(sym, rdate, "missed", f"missed the buy window {window}")
+        msg = (f"📅 Pre-earnings: missed today's buy window ({window}) — skipped {len(due)} candidate(s): "
+               + ", ".join(d[0] for d in due[:40]))
+        print(f"[pre-earnings] {msg}")
+        post(msg)
+        return
+    lines = [f"📅 **Pre-earnings check** — buy window {window}, {len(due)} candidate(s)"]
+    state, clock = trading_state(), market_clock(max_age=0)
+    if state != "on" or not is_open_now(clock):
+        why = (f"trading {state}" if state != "on"
+               else "market not open (Alpaca clock)" if clock else "Alpaca clock unreachable")
+        for sym, rdate, *_ in due:
+            mark(sym, rdate, "skipped", why)
+        lines.append(f"Skipped all: {why}")
+    else:
+        evaluate, rest = due[:PRE_EARNINGS_MAX_CANDIDATES], due[PRE_EARNINGS_MAX_CANDIDATES:]
+        for sym, rdate, *_ in rest:
+            mark(sym, rdate, "skipped", f"not in the top {PRE_EARNINGS_MAX_CANDIDATES} by revenue estimate")
+        for sym, rdate, timing, eps, rev in evaluate:
+            when = f"{date.fromisoformat(rdate):%a %b %d} {'before the open' if timing == 'bmo' else 'after the close'}"
+            label = f"**{sym}** (reports {when}, EPS est {eps if eps is not None else '?'})"
+            try:
+                if sum(s == "pre_earnings" for _, s in open_trade_rows()) >= MAX_PRE_EARNINGS_POSITIONS:
+                    why = f"max {MAX_PRE_EARNINGS_POSITIONS} pre-earnings positions reached"
+                    log_decision("pre_earnings", sym, "skipped", note=why)
+                    mark(sym, rdate, "skipped", why)
+                    lines.append(f"• {label} — skipped: {why}")
+                    continue
+                snap, px = account_snapshot(), latest_price(sym)
+                if not px:
+                    mark(sym, rdate, "skipped", "no price")
+                    lines.append(f"• {label} — skipped: no price")
+                    continue
+                hist = surprise_history(sym) or ["none available"]
+                ctx = (f"PRE-EARNINGS TRADE: you would buy now, ~{PRE_EARNINGS_MINUTES_BEFORE_CLOSE} min before "
+                       f"today's close, and hold through the report.\n"
+                       f"EARNINGS: {sym} reports {when}. Consensus EPS estimate: "
+                       f"{eps if eps is not None else 'unknown'}. Revenue estimate: "
+                       f"{f'${rev:,.0f}' if rev else 'unknown'}.\nRECENT EPS SURPRISES (newest first):\n"
+                       + "\n".join(f"  {h}" for h in hist) +
+                       "\nEarnings reactions are large in both directions: only buy with a real edge "
+                       "(e.g. a consistent beat history); max_hold_days is usually 1-3.")
+                dec = ask_trade("pre_earnings", sym, px, ctx, snap)
+                if dec["action"] != "buy":
+                    log_decision("pre_earnings", sym, "skipped", note="LLM: skip", dec=dec, px=px)
+                    mark(sym, rdate, "skipped", dec["reason"])
+                    lines.append(f"• {label} — skip: {dec['reason']}")
+                    continue
+                status, note = execute_decision(log_decision("pre_earnings", sym, "approved", dec=dec, px=px))
+                mark(sym, rdate, {"executed": "bought", "blocked": "blocked", "error": "error"}.get(status, "skipped"),
+                     note)
+                lines.append(f"• {label} — {'BUY, ' + note if status == 'executed' else status + ': ' + note}"
+                             f"\n  ↳ {dec['reason']}")
+            except Exception as e:
+                print(f"[pre-earnings] {sym}: error {e!r}")
+                mark(sym, rdate, "error", repr(e))
+                lines.append(f"• {label} — error: {e!r}"[:400])
+        if rest:
+            lines.append(f"Not evaluated (outside the top {PRE_EARNINGS_MAX_CANDIDATES} by revenue estimate): "
+                         + ", ".join(r[0] for r in rest[:40]) + (" …" if len(rest) > 40 else ""))
+    unknown = [r[0] for r in q("SELECT symbol FROM earnings WHERE fetched_day=? AND status='skipped' "
+                               "AND reason LIKE 'report timing unknown%'", (today.isoformat(),))]
+    if unknown:
+        lines.append(f"Skipped, report timing unknown: {', '.join(unknown[:40])}" + (" …" if len(unknown) > 40 else ""))
+    for ln in lines:
+        print(f"[pre-earnings] {ln}")
+    post(lines)
+
+def trading_tick():
+    """Runs every TRADE_LOOP_SECONDS in a thread. Each step is isolated so one failure doesn't stop the rest."""
+    clock = market_clock()
+    if clock is None:
+        return                            # warning already logged: no trading without Alpaca's clock
+    steps = [sync_trades, lambda: check_daily_loss(account_snapshot())]
+    if is_open_now(clock):
+        steps += [run_queued, close_expired]
+    steps.append(pre_earnings_tick)
+    for step in steps:
+        try:
+            step()
+        except APIError as e:
+            print(f"[trade] Alpaca error in {getattr(step, '__name__', 'step')}: {e}")
+        except Exception as e:
+            print(f"[trade] error in {getattr(step, '__name__', 'step')}: {e!r}")
+
+def portfolio_text():
+    if alpaca is None:
+        return "Alpaca isn't set up (ALPACA_KEY_ID / ALPACA_SECRET, `pip install alpaca-py`)."
+    snap = account_snapshot()
+    strat = dict(open_trade_rows())
+    lines = [f"{'sym':<7}{'qty':>6}{'entry':>9}{'now':>9}{'P&L $':>10}{'P&L%':>8}  strategy"]
+    for p in sorted(snap["positions"], key=lambda p: p["symbol"]):
+        lines.append(f"{p['symbol']:<7}{p['qty']:>6g}{p['entry']:>9.2f}{p['price']:>9.2f}{p['upl']:>+10.2f}"
+                     f"{p['uplpc']:>+7.2f}%  {strat.get(p['symbol'], 'not from bot')}")
+    if len(lines) == 1:
+        lines.append("(no open positions)")
+    foot = [f"Unrealized {sum(p['upl'] for p in snap['positions']):+,.2f} USD · cash ${snap['cash']:,.2f} · "
+            f"equity ${snap['equity']:,.2f} · today {snap['day_pl']:+,.2f} USD",
+            f"Trading: {trading_state()}"]
+    pending = q("SELECT ticker FROM trades WHERE status='pending'")
+    queued = q("SELECT ticker FROM decisions WHERE status='queued'")
+    if pending:
+        foot.append("Buy orders not filled yet: " + ", ".join(r[0] for r in pending))
+    if queued:
+        foot.append("Queued for the next open: " + ", ".join(r[0] for r in queued))
+    return "```\n" + "\n".join(lines) + "\n```\n" + "\n".join(foot)
+
+def pnl_text():
+    rows = q("SELECT strategy, pnl, pnl_pct, spy_entry, spy_exit FROM trades WHERE status='closed' AND pnl IS NOT NULL")
+    open_n = q(f"SELECT COUNT(*) FROM trades WHERE status IN {OPEN_STATUSES}")[0][0]
+    if not rows:
+        return f"No closed paper trades yet ({open_n} open — see /portfolio)."
+    groups = {}
+    for s, pnl, pct, s0, s1 in rows:
+        for g in (s, "ALL"):
+            groups.setdefault(g, []).append((pnl, pct, (s1 / s0 - 1) * 100 if s0 and s1 else None))
+    lines = [f"{'strategy':<14}{'n':>4}{'win%':>7}{'avg%':>8}{'total $':>11}{'vs SPY':>8}"]
+    for g in sorted(groups, key=lambda x: (x == "ALL", x)):
+        v = groups[g]
+        n = len(v)
+        ex = [pc - sp for _, pc, sp in v if sp is not None]
+        lines.append(f"{g:<14}{n:>4}{sum(p > 0 for p, _, _ in v) / n * 100:>6.0f}%"
+                     f"{sum(pc for _, pc, _ in v) / n:>+7.2f}%{sum(p for p, _, _ in v):>+11,.2f}"
+                     f"{(f'{sum(ex) / len(ex):+.2f}%' if ex else '-'):>8}")
+    return ("```\n" + "\n".join(lines) + "\n```\n"
+            "Closed paper trades. avg% = average return per trade; vs SPY = average return minus SPY's move "
+            f"over the same holding period. {open_n} trade(s) still open — see /portfolio.")
+
 # ---------------- follow-up questions ----------------
 def answer_question(item_id, question, user):
     row = q("SELECT source,title,link,ticker,text,analysis,ts FROM items WHERE id=?", (item_id,))
@@ -758,6 +1550,39 @@ async def recent_cmd(interaction: discord.Interaction):
 async def latency_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(await asyncio.to_thread(latency_text))
 
+async def _slow_reply(interaction, fn):
+    """Defer (Alpaca calls can take > 3 s), run fn in a thread, reply with its text or the error."""
+    await interaction.response.defer(thinking=True)
+    try:
+        text = await asyncio.to_thread(fn)
+    except Exception as e:
+        print(f"[trade] /{interaction.command.name if interaction.command else '?'} error: {e!r}")
+        text = f"Couldn't get that right now: {e}"
+    await interaction.followup.send(text[:2000])
+
+@tree.command(name="portfolio", description="Open paper-trading positions with unrealized P&L")
+async def portfolio_cmd(interaction: discord.Interaction):
+    await _slow_reply(interaction, portfolio_text)
+
+@tree.command(name="pnl", description="Realized paper-trading P&L, win rate and avg return per strategy, vs SPY")
+async def pnl_cmd(interaction: discord.Interaction):
+    await _slow_reply(interaction, pnl_text)
+
+@tree.command(name="pause", description="Stop the bot from opening new paper trades (exits keep running)")
+@app_commands.default_permissions(manage_guild=True)
+async def pause_cmd(interaction: discord.Interaction):
+    await asyncio.to_thread(set_setting, "paused", "1")
+    print(f"[trade] paused by {interaction.user}")
+    await interaction.response.send_message("⏸️ Paused: no new trades. Open positions keep their "
+                                            "take-profit / stop-loss / max-hold exits. Use /resume to continue.")
+
+@tree.command(name="resume", description="Allow the bot to open new paper trades again")
+@app_commands.default_permissions(manage_guild=True)
+async def resume_cmd(interaction: discord.Interaction):
+    await asyncio.to_thread(set_setting, "paused", "0")
+    print(f"[trade] resumed by {interaction.user}")
+    await interaction.response.send_message(f"▶️ Resumed. Trading: {await asyncio.to_thread(trading_state)}")
+
 async def send_posts(posts):
     """Send (channel_id, embed_or_text, item_id) posts. Returns [(item_id, posted_ts)] for news items."""
     sent = []
@@ -797,13 +1622,32 @@ async def tracker():
         print("checks error:", e); return
     await send_posts(posts)               # % follow-ups (news items are posted by the workers)
 
+@tasks.loop(seconds=TRADE_LOOP_SEC)
+async def trader():
+    try:
+        await asyncio.to_thread(trading_tick)
+    except Exception as e:
+        print(f"[trade] loop error: {e!r}")
+
 alpaca_task = None
 
 @client.event
 async def on_ready():
-    global alpaca_task
+    global alpaca_task, bot_loop
+    bot_loop = asyncio.get_running_loop()
     if not tracker.is_running():          # on_ready fires again after reconnects: start things once
         client.add_view(AskView())        # re-attach "Ask AI" buttons on old messages
+        if alpaca is None:
+            print("Market hours: Alpaca not configured" + ("" if HAVE_ALPACA_PY else " (pip install alpaca-py)")
+                  + " — using the 9:30-16:00 ET fallback for % tracking; paper trading unavailable")
+        if TRADING_ENABLED and alpaca is not None:
+            trader.start()
+            print(f"[trade] PAPER trading on: max ${MAX_USD_PER_TRADE:,.0f}/trade, {MAX_OPEN_POSITIONS} positions, "
+                  f"daily loss limit ${MAX_DAILY_LOSS_USD:,.0f}; state: {trading_state()}")
+        elif TRADING_ENABLED:
+            print("[trade] TRADING_ENABLED=true but Alpaca isn't configured — trading is off")
+        else:
+            print("[trade] paper trading off (TRADING_ENABLED=false)")
         tracker.start()                   # start polling even if command sync fails
         if RSS_SOURCES:
             rss_poller.start()
