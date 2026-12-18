@@ -1,23 +1,33 @@
 """
-Discord stock-news alert bot with % tracking.
+Discord stock-news LONG-TERM investing research bot.
 
 - News sources (switch with FEEDS_ENABLED): Alpaca/Benzinga real-time WebSocket (push),
   SEC 8-K filings (own fast loop, EDGAR_POLL_SECONDS), PR Newswire + GlobeNewswire RSS (POLL_SECONDS)
 - The same story from several sources is processed once: the first source to deliver it wins
-- Amazon Ergo (Bedrock) decides if an item is a likely upward catalyst
-- Posts alerts to a Discord channel, then follow-ups after 15m / 1h / 1d with the % move
-  (alerts outside regular market hours are tracked from the next market open)
-- Every posted item has an "Ask AI" button for follow-up questions about that news
-- New items are analysed in parallel (WORKERS threads) and posted as soon as each one is done
-- Market hours, holidays and early closes come from Alpaca's market clock/calendar
-- Optional AI paper trading on Alpaca (TRADING_ENABLED=true): strategies "news", "post_earnings",
-  "pre_earnings"; bracket orders with hard limits in code; every decision and trade stored in SQLite
-- Slash commands: /report (hit-rate and avg %), /recent (last alerts), /latency (publish -> post lag),
-  /portfolio, /pnl, /pause, /resume
+- Step 1 (LLM): classify every item (relevant? ticker? direction? confidence?)
+- Step 2 (LLM): for bullish items (direction "up", confidence >= LT_MIN_CONF) of companies with
+  market cap >= MIN_MARKET_CAP_USD and price >= MIN_PRICE, assume the short-term reaction is already
+  priced in and ask: does this change the LONG-TERM value? Input: the article, yfinance fundamentals,
+  1y return vs SPY and the ticker's earlier theses. Output: a thesis (view, horizon, durable, risks,
+  watch-for, conviction), stored in the `theses` table
+- A ticker's running conviction = recency-weighted average of its theses (LT_HALFLIFE_DAYS)
+- Positive theses with conviction >= LT_POST_CONV go to DISCORD_LT_CHANNEL_ID; every other relevant
+  item goes to the news channel with a TL;DR. Every post has an "Ask AI" button
+- Tracking: price + SPY at the thesis (or 15 min after the next open if it came outside regular hours),
+  then return vs SPY after +1 week, +1 month, +3, +6 and +12 months (daily closes from yfinance)
+- Optional PAPER portfolio on Alpaca (LT_TRADING_ENABLED=true): equal-weight, fractional, regular hours
+  only, no stops; weekly summary vs buy & hold SPY with the same budget
+- Paper-portfolio messages (buys, fills, sells with P&L, weekly summary, order errors) go to
+  DISCORD_TRADES_CHANNEL_ID (fallback: DISCORD_LT_CHANNEL_ID, then the alerts channel)
+- Slash commands: /report [days] (alias /ltreport), /recent [days] [only_posted], /watchlist,
+  /thesis <ticker>, /portfolio, /latency, /pause, /resume. theses / lt_checks / lt_trades / lt_equity
+  are never pruned, so reports cover any period
+
+Old day-trading tables (alerts, checks, decisions, trades, earnings) are kept untouched in the DB.
 
 Run:  python bot.py
 """
-import os, re, json, time, sqlite3, html, asyncio, threading, calendar, math, statistics
+import os, io, re, json, time, sqlite3, html, asyncio, threading, calendar, math, statistics
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone, time as dtime
 from zoneinfo import ZoneInfo
@@ -32,11 +42,10 @@ from dotenv import load_dotenv
 
 try:                                              # pip install alpaca-py  (market clock + paper trading)
     from alpaca.trading.client import TradingClient
-    from alpaca.trading.requests import (MarketOrderRequest, LimitOrderRequest, TakeProfitRequest, StopLossRequest,
-                                         GetCalendarRequest, GetOrdersRequest, GetOrderByIdRequest)
-    from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, QueryOrderStatus, AssetClass
+    from alpaca.trading.requests import MarketOrderRequest, GetCalendarRequest
+    from alpaca.trading.enums import OrderSide, TimeInForce
     from alpaca.data.historical import StockHistoricalDataClient
-    from alpaca.data.requests import StockLatestTradeRequest, StockLatestQuoteRequest
+    from alpaca.data.requests import StockLatestTradeRequest
     from alpaca.data.enums import DataFeed
     from alpaca.common.exceptions import APIError
     HAVE_ALPACA_PY = True
@@ -54,7 +63,6 @@ NEWS_CHANNEL_ID = int(os.getenv("DISCORD_NEWS_CHANNEL_ID") or CHANNEL_ID)  # all
 GUILD_ID = os.getenv("DISCORD_GUILD_ID")          # optional: makes slash commands appear instantly
 SEC_UA = os.environ["SEC_USER_AGENT"]             # e.g. "Gasper Test gasper@example.com"
 MODEL = os.getenv("MODEL", "global.amazon.ergo-1.0")
-MIN_CONF = float(os.getenv("MIN_CONFIDENCE", "0.7"))
 POLL_SEC = int(os.getenv("POLL_SECONDS", "30"))              # RSS feeds + % checkpoints
 EDGAR_POLL_SEC = int(os.getenv("EDGAR_POLL_SECONDS", "10"))  # SEC 8-K feed
 ALPACA_KEY_ID, ALPACA_SECRET = os.getenv("ALPACA_KEY_ID"), os.getenv("ALPACA_SECRET")
@@ -81,7 +89,6 @@ def _compile_patterns(spec):
 ALPACA_SKIP = _compile_patterns(os.getenv("ALPACA_SKIP_PATTERNS") or DEFAULT_ALPACA_SKIP)
 WORKERS = int(os.getenv("WORKERS", "6"))          # items analysed in parallel
 SEC_MIN_INTERVAL = 0.125                          # <= 8 req/s to sec.gov (fair-access limit is 10)
-CHECKPOINTS = {15: "15m", 60: "1h", 1440: "1d"}   # minutes after alert (or after next open)
 BENCH = "SPY"
 MAX_TRIES = 3                                     # LLM attempts per item before giving up
 
@@ -90,29 +97,25 @@ ET = ZoneInfo("America/New_York")
 def _env_bool(name, default="false"):
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
-# ---- paper trading (hard limits: enforced in code, the LLM cannot override them) ----
-TRADING_ENABLED = _env_bool("TRADING_ENABLED")
-MAX_USD_PER_TRADE = float(os.getenv("MAX_USD_PER_TRADE", "1000"))
-MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "5"))
-MAX_DAILY_LOSS_USD = float(os.getenv("MAX_DAILY_LOSS_USD", "300"))
-MAX_PRE_EARNINGS_POSITIONS = 2
-TRADE_LOOP_SEC = int(os.getenv("TRADE_LOOP_SECONDS", "60"))        # fills / exits / queue / pre-earnings
-QUEUE_WINDOW_MIN = 30                             # queued off-hours buys must run within 30 min of the open
-QUEUED_MAX_GAP_PCT = float(os.getenv("QUEUED_MAX_GAP_PCT", "10"))  # skip a queued buy that gapped up more
-PRE_EARNINGS_MINUTES_BEFORE_CLOSE = int(os.getenv("PRE_EARNINGS_MINUTES_BEFORE_CLOSE", "30"))
-PRE_EARNINGS_WINDOW_MIN = int(os.getenv("PRE_EARNINGS_WINDOW_MINUTES", "15"))  # after that: missed, skip
-PRE_EARNINGS_MAX_CANDIDATES = int(os.getenv("PRE_EARNINGS_MAX_CANDIDATES", "15"))  # LLM calls per day
-PRE_EARNINGS_WATCHLIST = [s.strip().upper() for s in os.getenv("PRE_EARNINGS_WATCHLIST", "").split(",") if s.strip()]
-FINNHUB_KEY = os.getenv("FINNHUB_KEY")
-# clamps for the LLM's bracket parameters
-TP_RANGE, SL_RANGE, HOLD_RANGE = (1.0, 50.0), (1.0, 25.0), (1, 30)
-# ---- optional extended-hours trading (news buys + all exits; pre-earnings stays regular-hours only) ----
-EXTENDED_HOURS_TRADING = _env_bool("EXTENDED_HOURS_TRADING")
-EXT_ALL_SESSIONS = ("pre", "after", "overnight")
-EXT_SESSIONS = {s.strip().lower() for s in os.getenv("EXTENDED_SESSIONS", "pre,after").split(",") if s.strip()}
-EXT_LIMIT_BUFFER_PCT = float(os.getenv("EXT_LIMIT_BUFFER_PCT", "0.5"))   # buy: ask + x%, sell: bid - x%
-EXT_FILL_TIMEOUT_MIN = float(os.getenv("EXT_FILL_TIMEOUT_MIN", "10"))     # unfilled limit -> cancel
-EXT_MAX_SPREAD_PCT = float(os.getenv("EXT_MAX_SPREAD_PCT", "2"))          # wider spread -> no buy
+# ---- long-term analysis ----
+LT_CHANNEL_ID = int(os.getenv("DISCORD_LT_CHANNEL_ID") or CHANNEL_ID)      # positive long-term theses
+TRADES_CHANNEL_ID = int(os.getenv("DISCORD_TRADES_CHANNEL_ID") or LT_CHANNEL_ID)   # paper-portfolio messages
+LT_MIN_CONF = float(os.getenv("LT_MIN_CONF", "0.6"))        # step-1 "up" confidence needed for step 2
+LT_POST_CONV = float(os.getenv("LT_POST_CONV", "0.6"))      # post positive theses with conviction >= this
+MIN_MARKET_CAP_USD = float(os.getenv("MIN_MARKET_CAP_USD", "1000000000"))
+MIN_PRICE = float(os.getenv("MIN_PRICE", "5"))
+LT_HALFLIFE_DAYS = float(os.getenv("LT_HALFLIFE_DAYS", "90"))   # weight of a thesis halves every N days
+LT_HORIZONS = {"1w": 7, "1m": 30, "3m": 91, "6m": 182, "12m": 365}   # tracking: calendar days after base
+LT_BASE_DELAY_MIN = 15                            # off-hours thesis: base price 15 min after the next open
+LT_TRACK_EVERY_SEC = 900                          # horizon checks (daily closes) at most every 15 min
+# ---- optional long-term PAPER portfolio (rules in code, no LLM trade decisions) ----
+LT_TRADING_ENABLED = _env_bool("LT_TRADING_ENABLED")
+LT_BUY_CONV = float(os.getenv("LT_BUY_CONV", "0.7"))        # buy positive theses with conviction >= this
+LT_SELL_CONV = 0.4                                # sell when the running conviction drops below this
+LT_MAX_POSITIONS = int(os.getenv("LT_MAX_POSITIONS", "8"))
+TOTAL_BUDGET_USD = float(os.getenv("TOTAL_BUDGET_USD", "200"))
+LT_BUY_MAX_AGE_DAYS = 5                           # a thesis can trigger a buy for this long (regular hours)
+TRADE_LOOP_SEC = int(os.getenv("TRADE_LOOP_SECONDS", "60"))        # fills / sells / buys / weekly summary
 
 # paper=True is hard-coded: this bot never talks to a live trading account
 alpaca = data_client = None
@@ -155,17 +158,23 @@ the news item below. Ground your answer in the item text. You may add general fi
 but say clearly when something is not stated in the item or when you are unsure, and never invent figures.
 Keep answers under 180 words, plain text. Don't tell people to buy or sell."""
 
-TRADE_PROMPT = f"""You manage a small PAPER stock-trading account (long only, no margin, no options) and decide
-whether to open a position right now. Answer ONLY with JSON:
-{{"action": "buy" | "skip", "usd": <dollars to invest>, "take_profit_pct": <% above entry>,
- "stop_loss_pct": <% below entry>, "max_hold_days": <whole days>, "reason": "<1-2 sentences>"}}
-Hard limits are enforced in code and you cannot exceed them: max ${MAX_USD_PER_TRADE:.0f} per trade,
-max {MAX_OPEN_POSITIONS} open positions, one position per ticker, max {MAX_PRE_EARNINGS_POSITIONS} pre-earnings positions,
-no new trades after a ${MAX_DAILY_LOSS_USD:.0f} daily loss. take_profit_pct {TP_RANGE[0]:g}-{TP_RANGE[1]:g},
-stop_loss_pct {SL_RANGE[0]:g}-{SL_RANGE[1]:g}, max_hold_days {HOLD_RANGE[0]}-{HOLD_RANGE[1]}.
-Every buy is a bracket order: market buy + take-profit limit + stop-loss at your percentages.
-Skip when the news is likely already priced in, the stock is illiquid or a penny stock, the edge is unclear,
-or the risk/reward is poor. Size down when less sure. Skipping is a perfectly good answer."""
+LT_PROMPT = """You are a skeptical long-term equity analyst. A news item was just flagged as bullish for the
+stock. Assume the SHORT-TERM reaction is already priced in (pre-market / the first minutes of trading). Your only
+question: does this news change the company's LONG-TERM value (3-24 months), and is that already in the price?
+Use the fundamentals, the 1-year performance vs SPY and our earlier theses on this ticker (update or reverse
+them if the new facts warrant it). Answer ONLY with JSON:
+{"long_term_view": "positive" | "neutral" | "negative", "horizon_months": <3-24>,
+ "durable": true | false, "thesis": "<2-3 sentences>",
+ "priced_in_note": "<one sentence: what the market has likely already priced in>",
+ "key_risks": ["<risk>", ...], "watch_for": ["<milestone that would confirm or break the thesis>", ...],
+ "conviction": <0..1>}
+durable = a lasting change to the business (new revenue stream, structural margin change, transformative M&A,
+regulatory moat) vs a one-off (single contract, one good quarter, a financing, a partnership announcement).
+Be skeptical: most news does NOT change long-term value. One-off contracts, hype press releases, "strategic
+partnerships" without numbers, and small caps with weak fundamentals (losses, shrinking revenue, heavy debt)
+should be neutral. A positive view needs a concrete, material, durable reason relative to the company's size,
+and a valuation that does not already assume it. Conviction above 0.7 should be rare. Never invent numbers:
+if a figure is not in the article or the fundamentals, don't state it."""
 
 # ---------------- db (shared between threads) ----------------
 db = sqlite3.connect(os.getenv("DB_PATH", "bot.db"), check_same_thread=False)
@@ -209,6 +218,28 @@ with lock:
     CREATE TABLE IF NOT EXISTS earnings (
       symbol TEXT, report_date TEXT, timing TEXT, buy_day TEXT, eps_estimate REAL, revenue_estimate REAL,
       source TEXT, status TEXT, reason TEXT, fetched_day TEXT, PRIMARY KEY (symbol, report_date));
+    -- ===== long-term mode (the tables above are kept for the old day-trading data) =====
+    -- one row per long-term analysis. base_ts = when tracking starts (thesis time in regular hours,
+    -- else 15 min after the next open); p0/spy0 = prices at base_ts (filled later for off-hours theses).
+    -- trade_status: NULL (not handled by the portfolio yet) | bought | held | skipped: <why>
+    CREATE TABLE IF NOT EXISTS theses (
+      id INTEGER PRIMARY KEY, ts REAL, ticker TEXT, item_id INTEGER, title TEXT, link TEXT, event TEXT,
+      st_confidence REAL, view TEXT, horizon_months INTEGER, durable INTEGER, thesis TEXT, priced_in TEXT,
+      risks TEXT, watch_for TEXT, conviction REAL, running_conv REAL, session TEXT, base_ts REAL, p0 REAL,
+      spy0 REAL, fundamentals TEXT, posted INTEGER, trade_status TEXT);
+    CREATE INDEX IF NOT EXISTS theses_ticker ON theses(ticker, ts);
+    -- return vs SPY per thesis and horizon (daily closes on/after base day + N days)
+    CREATE TABLE IF NOT EXISTS lt_checks (
+      thesis_id INTEGER, horizon TEXT, days INTEGER, day TEXT, price REAL, spy REAL, ret REAL, spy_ret REAL,
+      excess REAL, measured_ts REAL, PRIMARY KEY (thesis_id, horizon));
+    -- long-term paper portfolio. status: pending (buy sent) | open | closing (sell sent) | closed | cancelled
+    CREATE TABLE IF NOT EXISTS lt_trades (
+      id INTEGER PRIMARY KEY, thesis_id INTEGER, ticker TEXT, status TEXT, usd REAL, order_id TEXT,
+      submitted_ts REAL, qty REAL, entry_ts REAL, entry_price REAL, spy_entry REAL, exit_order_id TEXT,
+      exit_reason TEXT, exit_ts REAL, exit_price REAL, spy_exit REAL, pnl REAL, pnl_pct REAL);
+    -- one row per ET day: portfolio value and SPY (for "value vs buy & hold SPY" over any period)
+    CREATE TABLE IF NOT EXISTS lt_equity (day TEXT PRIMARY KEY, ts REAL, value REAL, spy REAL);
+    -- theses, lt_checks, lt_trades and lt_equity are never deleted or pruned (full history for /report)
     """)
     # migrate older databases
     # alerts.session: regular | pre | post | closed;  base_ts: time % tracking starts;  p_prev: last price at alert
@@ -221,7 +252,9 @@ with lock:
                        ("trades", "session TEXT"), ("trades", "exit_session TEXT"), ("trades", "entry_type TEXT"),
                        ("trades", "managed INTEGER DEFAULT 0"), ("trades", "exit_intent TEXT"),
                        ("trades", "exit_submitted_ts REAL"), ("trades", "orig_qty REAL"),
-                       ("trades", "partial_pnl REAL DEFAULT 0")):
+                       ("trades", "partial_pnl REAL DEFAULT 0"),
+                       # theses.msg_url: Discord link of the posted thesis (for trade messages)
+                       ("theses", "msg_url TEXT")):
         try:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -397,38 +430,6 @@ def _hhmm(day, s):
         return None
     return _epoch(datetime.combine(day, dtime(int(s[:2]), int(s[2:]))))
 
-def trading_session(ts=None):
-    """regular | pre | after | overnight | closed, all from Alpaca's calendar (open/close and
-    session_open/session_close). Overnight = from the session-close time on the evening before a trading
-    day until that day's session open. None if the calendar is unavailable (=> no extended trading)."""
-    ts = time.time() if ts is None else ts
-    cal = trading_calendar()
-    ses = _cal.get("sessions")
-    if not cal or not ses:
-        return None
-    d = datetime.fromtimestamp(ts, ET).date()
-    if d in cal:
-        o, c = cal[d]
-        so, sc = ses.get(d, (None, None))
-        if o <= ts < c:
-            return "regular"
-        if so and so <= ts < o:
-            return "pre"
-        if sc and c <= ts < sc:
-            return "after"
-    for day in (d, d + timedelta(days=1)):
-        so, sc = ses.get(day, (None, None))
-        if day in cal and so and sc:
-            start = _epoch(datetime.combine(day - timedelta(days=1), datetime.fromtimestamp(sc, ET).time()))
-            if start <= ts < so:
-                return "overnight"
-    return "closed"
-
-def prev_trading_day(d):
-    cal = trading_calendar() or {}
-    earlier = [x for x in cal if x < d]
-    return max(earlier) if earlier else None
-
 # fallback ONLY for % tracking when Alpaca is unreachable — never used for orders
 _FALLBACK_OPEN, _FALLBACK_CLOSE = dtime(9, 30), dtime(16, 0)
 
@@ -578,85 +579,27 @@ def process(src, title, summary, link, hint, pub_ts):
     tic = str(c.get("ticker") or "").upper().replace(".", "-") or None
     conf = to_float(c.get("confidence"))
 
-    # 1) bullish alert (tracked for %)
-    if direction == "up" and tic:
-        now = time.time()
-        last = price(tic)
-        if last is None:
-            print(f"skip  {tic:<6} no price (yfinance) {title[:70]}")
-        else:
-            notify = conf >= MIN_CONF
-            session = market_session(now)
-            if session == "regular":
-                p0, b0, base_ts, p_prev = last, price(BENCH), now, None
-            else:                         # stale quote now; base price is taken at the next open
-                p0, b0, base_ts, p_prev = None, None, next_open(now), last
-            item_id = save_item(src, title, link, tic, text, c, pub_ts)
-            alert_id = q_insert("INSERT INTO alerts (ts,source,title,link,ticker,event,confidence,notified,p0,b0,"
-                                "session,base_ts,p_prev,item_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (now, src, title, link, tic, event, conf, int(notify), p0, b0, session,
-                                 base_ts, p_prev, item_id))
-            print(f"{'ALERT' if notify else 'track'} {tic} {conf:.2f} [{session}] {title[:80]}")
-            if notify and TRADING_ENABLED and alpaca is not None:
-                # separate pool task, so the trade decision never delays the alert post
-                executor.submit(trade_on_alert, alert_id, item_id, tic, c).add_done_callback(_log_worker_error)
-            if notify:
-                emb = discord.Embed(title=f"📈 {tic} — {event}"[:256], url=link or None,
-                                    description=f"**{title[:240]}**\n{tldr}\n*Why bullish:* "
-                                                f"{c.get('reason', '')}"[:4000],
-                                    color=0x2ecc71)
-                emb.add_field(name="Confidence", value=f"{conf:.2f}")
-                if session == "regular":
-                    emb.add_field(name="Price at alert", value=f"{p0:.2f}")
-                else:
-                    emb.add_field(name="Last price", value=f"{last:.2f}")
-                    emb.add_field(name="Tracking", value=f"from next open ({session}-market alert)")
-                emb.set_footer(text=f"{src} · {published_ago(pub_ts)}")
-                return [(CHANNEL_ID, emb, item_id)]   # don't duplicate it in the news feed
+    # 1) bullish with enough confidence -> step 2: does it change the LONG-TERM value?
+    item_id, lt_note = None, None
+    if direction == "up" and tic and conf >= LT_MIN_CONF:
+        item_id = save_item(src, title, link, tic, text, c, pub_ts)
+        posts, lt_note = long_term(item_id, tic, title, link, text, c, event, conf, pub_ts, src)
+        if posts:
+            return posts                  # posted to the long-term channel: not duplicated in the news feed
 
-    # 2) every other relevant economy item -> news feed with TL;DR
-    if c.get("relevant"):
+    # 2) every other relevant economy item -> news feed with TL;DR (+ the long-term verdict, if any)
+    if c.get("relevant") or lt_note:
         icon, color = {"up": ("🟢", 0x2ecc71), "down": ("🔴", 0xe74c3c)}.get(direction, ("⚪", 0x95a5a6))
         head = f"{icon} {tic + ' — ' if tic else ''}{event}"
-        emb = discord.Embed(title=head[:250], url=link or None,
-                            description=(tldr or title[:240])[:4000], color=color)
+        desc = (tldr or title[:240]) + (f"\n*Long-term:* {lt_note}" if lt_note else "")
+        emb = discord.Embed(title=head[:250], url=link or None, description=desc[:4000], color=color)
         emb.set_footer(text=f"{src} · {published_ago(pub_ts)} · {title[:150]}")
-        item_id = save_item(src, title, link, tic, text, c, pub_ts)
+        if item_id is None:
+            item_id = save_item(src, title, link, tic, text, c, pub_ts)
         print(f"news  {tic or '-':<6} {direction:<7} {title[:80]}")
         return [(NEWS_CHANNEL_ID, emb, item_id)]
     print(f"skip  {tic or '-':<6} irrelevant {title[:80]}")
     return []
-
-def run_checks():
-    msgs, now = [], time.time()
-    rows = q("SELECT id, COALESCE(base_ts, ts), ticker, p0, b0, notified, p_prev FROM alerts "
-             "WHERE COALESCE(base_ts, ts) > ?", (now - 2 * 86400,))
-    for aid, t0, tic, p0, b0, notified, p_prev in rows:
-        if now < t0:
-            continue                      # off-hours alert, market not open yet
-        if p0 is None:                    # first poll after the open: set the base price
-            p0, b0 = price(tic), price(BENCH)
-            if p0 is None:
-                continue
-            q("UPDATE alerts SET p0=?, b0=? WHERE id=?", (p0, b0, aid), commit=True)
-            if notified and p_prev:
-                gap = (p0 / p_prev - 1) * 100
-                msgs.append((CHANNEL_ID, f"🔔 **{tic}** market open: {p0:.2f} "
-                                         f"(**{gap:+.2f}%** vs price at alert) — tracking % from here", None))
-        for mins, label in CHECKPOINTS.items():
-            if now < t0 + mins * 60 or q("SELECT 1 FROM checks WHERE alert_id=? AND minutes=?", (aid, mins)):
-                continue
-            p, b = price(tic), price(BENCH)
-            if p is None or b is None or not b0:
-                continue                  # need both prices, otherwise "vs SPY" would be wrong
-            pct = (p / p0 - 1) * 100
-            excess = pct - (b / b0 - 1) * 100
-            q("INSERT INTO checks VALUES (?,?,?,?,?,?)", (aid, mins, p, b, pct, excess), commit=True)
-            if notified:
-                icon = "🟢" if pct > 0 else "🔴"
-                msgs.append((CHANNEL_ID, f"{icon} **{tic}** after {label}: **{pct:+.2f}%** "
-                                         f"(vs {BENCH} {excess:+.2f}%)", None))
-    return msgs
 
 fails, fails_lock = {}, threading.Lock()     # item key -> failed LLM attempts
 inflight, inflight_lock = set(), threading.Lock()
@@ -738,14 +681,14 @@ def poll_feeds(loop, sources, label):
 
 _last_prune = 0.0
 def track():
-    """% checkpoints (+ hourly cleanup of old dedup rows). Returns follow-up posts."""
+    """Long-term tracking (base prices + horizon returns) and hourly cleanup of old dedup rows."""
     global _last_prune
     if time.time() - _last_prune > 3600:
         _last_prune = time.time()
         cutoff = _last_prune - 8 * 86400
         q("DELETE FROM arrivals WHERE arrival_ts < ?", (cutoff,), commit=True)
         q("DELETE FROM headlines WHERE first_ts < ?", (cutoff,), commit=True)
-    return run_checks()
+    lt_track()
 
 def on_alpaca_news(loop, m):
     """Called on the event loop for each Alpaca news message (T == "n")."""
@@ -810,12 +753,9 @@ async def alpaca_news():
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, 300)
 
-# ---------------- paper trading (Alpaca) ----------------
-trade_lock = threading.RLock()          # limit checks + order placement happen one at a time
+# ---------------- shared helpers ----------------
+trade_lock = threading.RLock()          # portfolio orders happen one at a time
 bot_loop = None                         # set in on_ready; lets threads post to Discord
-OPEN_STATUSES = "('pending','open','closing')"
-EXIT_LABELS = {"take_profit": "take-profit hit", "stop_loss": "stop-loss hit",
-               "max_hold": "max hold time reached", "external": "closed outside the bot"}
 
 def setting(key, default=None):
     rows = q("SELECT value FROM settings WHERE key=?", (key,))
@@ -841,29 +781,75 @@ def ev(x):
 def yf_symbol(sym):                     # Alpaca 'BRK.B' -> yfinance 'BRK-B'
     return sym.replace(".", "-")
 
-def round_px(p):                        # Alpaca rejects sub-penny prices >= $1
-    return round(p, 2) if p >= 1 else round(p, 4)
+def alpaca_symbol(tic):                 # yfinance 'BRK-B' -> Alpaca 'BRK.B'
+    return tic.replace("-", ".")
 
 def clamp(x, lo, hi):
     return max(lo, min(hi, x))
 
-def post(lines):
-    """Post text to the alerts channel from any thread (split into <2000-char messages)."""
-    chunks, cur = [], ""
-    for ln in ([lines] if isinstance(lines, str) else lines):
-        ln = ln[:1900]
-        if cur and len(cur) + len(ln) + 1 > 1900:
-            chunks.append(cur); cur = ""
-        cur = f"{cur}\n{ln}" if cur else ln
+def usd_short(x):
+    if x is None:
+        return "n/a"
+    for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
+        if abs(x) >= div:
+            return f"${x / div:.1f}{suf}"
+    return f"${x:,.0f}"
+
+def split_msg(text, limit=1990):
+    """Split into Discord-sized messages at blank lines. A paragraph that is too long is split at lines;
+    an oversized ``` code block becomes several complete code blocks."""
+    out, cur = [], ""
+
+    def add(piece):
+        nonlocal cur
+        if cur and len(cur) + 2 + len(piece) > limit:
+            out.append(cur); cur = ""
+        cur = f"{cur}\n\n{piece}" if cur else piece
+
+    for para in text.split("\n\n"):
+        if len(para) <= limit:
+            add(para); continue
+        lines = para.split("\n")
+        fenced = len(lines) > 2 and lines[0].startswith("```") and lines[-1].strip() == "```"
+        if fenced:
+            lines = lines[1:-1]
+        room = limit - (8 if fenced else 0)
+        block = ""
+        for ln in (ln[i:i + room] for ln in lines for i in range(0, max(len(ln), 1), room)):
+            if block and len(block) + 1 + len(ln) > room:
+                add(f"```\n{block}\n```" if fenced else block); block = ""
+            block = f"{block}\n{ln}" if block else ln
+        if block:
+            add(f"```\n{block}\n```" if fenced else block)
     if cur:
-        chunks.append(cur)
-    if bot_loop is None or not chunks:
+        out.append(cur)
+    return out or ["(empty)"]
+
+_errors_posted = set()
+def post_error_once(key, text):
+    """Order errors go to the trades channel once per (trade, error), not on every retry tick."""
+    if key not in _errors_posted:
+        _errors_posted.add(key)
+        post(text)
+
+def thesis_ref(thesis_id):
+    """' · [thesis](discord link)' or the article link, for trade messages."""
+    r = q("SELECT msg_url, link FROM theses WHERE id=?", (thesis_id,))
+    if not r:
+        return ""
+    url, link = r[0]
+    return f" · [thesis]({url})" if url else f" · [article](<{link}>)" if link else ""
+
+def post(text, channel=None):
+    """Post text from any thread (default: the trades channel), split into Discord-sized messages."""
+    if bot_loop is None or not text:
         return
+    ch = channel or TRADES_CHANNEL_ID
     try:
-        asyncio.run_coroutine_threadsafe(send_posts([(CHANNEL_ID, c, None) for c in chunks]),
+        asyncio.run_coroutine_threadsafe(send_posts([(ch, m, None) for m in split_msg(text)]),
                                          bot_loop).result(timeout=60)
     except Exception as e:
-        print(f"[trade] discord post error: {e!r}")
+        print(f"[lt] discord post error: {e!r}")
 
 def latest_price(sym):
     """Latest trade from Alpaca (IEX feed works on the free plan); yfinance as fallback."""
@@ -874,772 +860,662 @@ def latest_price(sym):
             if p:
                 return p
         except Exception as e:
-            print(f"[trade] Alpaca price for {sym} failed ({e!r}), using yfinance")
+            print(f"[lt] Alpaca price for {sym} failed ({e!r}), using yfinance")
     return price(yf_symbol(sym))
 
-# ---- Alpaca-only prices: used for every order price (never yfinance) ----
-def _feed(session):
-    return DataFeed.OVERNIGHT if session == "overnight" else DataFeed.IEX
-
-def alpaca_last_trade(sym, session=None):
-    if data_client is None:
-        return None
+# ---------------- market data (yfinance) ----------------
+def daily_bars(sym, start, end):
+    """Raw (not dividend-adjusted) daily bars [start, end) as {date: (open, close)}; {} if unavailable."""
     try:
-        t = data_client.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols=sym, feed=_feed(session)))
-        return fnum(t[sym].price) or None
+        h = yf.Ticker(yf_symbol(sym)).history(start=start.isoformat(), end=end.isoformat(), auto_adjust=False)
     except Exception as e:
-        print(f"[trade] Alpaca last trade for {sym} failed: {e!r}")
-        return None
+        print(f"[lt] yfinance history {sym} failed: {e!r}")
+        return {}
+    if h is None or h.empty:
+        return {}
+    return {ts.date(): (fnum(r["Open"]), fnum(r["Close"])) for ts, r in h.iterrows()}
 
-def alpaca_quote(sym, session=None):
-    """(bid, ask) from Alpaca's latest quote; None for a missing side."""
-    if data_client is None:
-        return None, None
+_ret1y_cache = {}
+def one_year_return(sym):
+    key = (sym, et_today())
+    if key not in _ret1y_cache:
+        end = et_today() + timedelta(days=1)
+        bars = daily_bars(sym, end - timedelta(days=372), end)
+        closes = [c for _, (_, c) in sorted(bars.items()) if c]
+        _ret1y_cache[key] = (closes[-1] / closes[0] - 1) * 100 if len(closes) > 150 else None
+    return _ret1y_cache[key]
+
+def fundamentals(tic):
+    """Snapshot from yfinance; missing fields are None."""
+    t = yf.Ticker(tic)
     try:
-        qt = data_client.get_stock_latest_quote(StockLatestQuoteRequest(symbol_or_symbols=sym, feed=_feed(session)))[sym]
-        bid, ask = fnum(qt.bid_price), fnum(qt.ask_price)
-        return (bid if bid and bid > 0 else None), (ask if ask and ask > 0 else None)
+        info = t.info or {}
     except Exception as e:
-        print(f"[trade] Alpaca quote for {sym} failed: {e!r}")
-        return None, None
+        print(f"[lt] yfinance info {tic} failed: {e!r}")
+        info = {}
+    mcap = fnum(info.get("marketCap"))
+    if not mcap:
+        try:
+            mcap = fnum(t.fast_info["market_cap"])
+        except Exception:
+            mcap = None
+    g = lambda k: fnum(info.get(k))
+    r1, spy1 = one_year_return(tic), one_year_return(BENCH)
+    return {"name": info.get("longName") or info.get("shortName"), "sector": info.get("sector"),
+            "industry": info.get("industry"), "market_cap": mcap, "revenue_ttm": g("totalRevenue"),
+            "revenue_growth_yoy": g("revenueGrowth"), "gross_margin": g("grossMargins"),
+            "operating_margin": g("operatingMargins"), "profit_margin": g("profitMargins"),
+            "free_cash_flow": g("freeCashflow"), "pe_trailing": g("trailingPE"), "pe_forward": g("forwardPE"),
+            "debt_to_equity_pct": g("debtToEquity"), "week52_low": g("fiftyTwoWeekLow"),
+            "week52_high": g("fiftyTwoWeekHigh"), "return_1y_pct": r1, "spy_return_1y_pct": spy1}
 
-def ext_session_now(clock):
-    """The current extended session if extended-hours trading is allowed in it right now, else None."""
-    if not EXTENDED_HOURS_TRADING or clock is None or is_open_now(clock):
-        return None
-    s = trading_session()
-    return s if s in EXT_SESSIONS else None
+def fund_text(f, px):
+    pct = lambda v: "n/a" if v is None else f"{v * 100:+.1f}%"
+    num = lambda v, fmt="{:.1f}": "n/a" if v is None else fmt.format(v)
+    rng = (f"{num(f['week52_low'], '{:.2f}')} - {num(f['week52_high'], '{:.2f}')}" +
+           (f" (price is {(px / f['week52_high'] - 1) * 100:+.0f}% vs the high)" if f["week52_high"] else ""))
+    vs = (f"{f['return_1y_pct']:+.1f}% vs SPY {f['spy_return_1y_pct']:+.1f}%"
+          if f["return_1y_pct"] is not None and f["spy_return_1y_pct"] is not None else "n/a")
+    return "\n".join([
+        f"  company: {f['name'] or 'n/a'} ({f['sector'] or 'n/a'} / {f['industry'] or 'n/a'})",
+        f"  market cap: {usd_short(f['market_cap'])}; revenue (ttm): {usd_short(f['revenue_ttm'])}; "
+        f"revenue growth yoy: {pct(f['revenue_growth_yoy'])}",
+        f"  margins: gross {pct(f['gross_margin'])}, operating {pct(f['operating_margin'])}, "
+        f"net {pct(f['profit_margin'])}; free cash flow: {usd_short(f['free_cash_flow'])}",
+        f"  P/E trailing {num(f['pe_trailing'])}, forward {num(f['pe_forward'])}; debt/equity "
+        + ("n/a" if f["debt_to_equity_pct"] is None else f"{f['debt_to_equity_pct'] / 100:.2f}x"),
+        f"  52-week range: {rng}",
+        f"  1-year return: {vs}"])
 
-def account_snapshot():
-    a = alpaca.get_account()
-    cash = fnum(a.cash) or 0.0
-    nmbp = fnum(getattr(a, "non_marginable_buying_power", None))
-    equity, last_eq = fnum(a.equity) or 0.0, fnum(a.last_equity) or 0.0
-    return {"cash": cash,
-            "available": min(cash, nmbp) if nmbp is not None else cash,      # no margin: cash only
-            "equity": equity, "day_pl": equity - last_eq,
-            "blocked": bool(getattr(a, "trading_blocked", False) or getattr(a, "account_blocked", False)),
-            "positions": [{"symbol": p.symbol, "qty": fnum(p.qty) or 0, "entry": fnum(p.avg_entry_price) or 0,
-                           "price": fnum(p.current_price) or 0, "upl": fnum(p.unrealized_pl) or 0,
-                           "uplpc": (fnum(p.unrealized_plpc) or 0) * 100} for p in alpaca.get_all_positions()]}
+# ---------------- long-term analysis (step 2) ----------------
+def normalize_thesis(d):
+    view = str(d.get("long_term_view") or "").strip().lower()
+    view = view if view in ("positive", "neutral", "negative") else "neutral"
 
-def open_trade_rows():
-    return q(f"SELECT ticker, strategy FROM trades WHERE status IN {OPEN_STATUSES}")
+    def lst(x):
+        x = [x] if isinstance(x, str) else (x if isinstance(x, list) else [])
+        return [str(i).strip()[:200] for i in x if str(i).strip()][:5]
 
-def halted_today():
-    return setting("halted_day") == et_today().isoformat()
+    dur = d.get("durable")
+    return {"view": view,
+            "horizon": int(clamp(round(to_float(d.get("horizon_months")) or 12), 3, 24)),
+            "durable": dur is True or str(dur).strip().lower() == "true",
+            "thesis": str(d.get("thesis") or "").strip()[:900] or "(no thesis given)",
+            "priced_in": str(d.get("priced_in_note") or "").strip()[:400] or "(not given)",
+            "risks": lst(d.get("key_risks")), "watch": lst(d.get("watch_for")),
+            "conviction": clamp(to_float(d.get("conviction")), 0.0, 1.0)}
 
-def check_daily_loss(snap):
-    """Once today's account P&L reaches -MAX_DAILY_LOSS_USD, no new trades for the rest of the day."""
-    if not halted_today() and snap["day_pl"] <= -MAX_DAILY_LOSS_USD:
-        set_setting("halted_day", et_today().isoformat())
-        msg = (f"🛑 Daily loss limit hit (today {snap['day_pl']:+,.2f} USD, limit -{MAX_DAILY_LOSS_USD:,.0f}). "
-               "No new trades until the next trading day; open positions keep their exits.")
-        print(f"[trade] {msg}")
-        post(msg)
-    return halted_today()
+def thesis_score(view, conv):
+    """A thesis' contribution to the running conviction: positive = its conviction, neutral = 0.3,
+    negative = 0 (so neutral news slowly dilutes and negative news pulls the running number down)."""
+    return (conv or 0.0) if view == "positive" else 0.3 if view == "neutral" else 0.0
 
-def trading_state():
-    if not TRADING_ENABLED:
-        return "disabled (TRADING_ENABLED=false)"
+def running_conviction(tic, at=None):
+    """Recency-weighted average of the ticker's thesis scores (weight halves every LT_HALFLIFE_DAYS)."""
+    at = at or time.time()
+    num = den = 0.0
+    for ts, view, conv in q("SELECT ts, view, conviction FROM theses WHERE ticker=? AND ts<=?", (tic, at)):
+        w = 0.5 ** (max(0.0, at - ts) / 86400 / LT_HALFLIFE_DAYS)
+        num += w * thesis_score(view, conv)
+        den += w
+    return num / den if den else None
+
+def long_term(item_id, tic, title, link, text, c, event, conf, pub_ts, src):
+    """Worker thread. Returns (posts, note): posts = [(LT_CHANNEL_ID, embed, item_id)] for a positive
+    thesis with conviction >= LT_POST_CONV, else []; note = one line for the news feed."""
+    px = price(tic)
+    if px is None:
+        print(f"LT    {tic:<6} skipped: no price"); return [], "not analysed (no price)"
+    if px < MIN_PRICE:
+        print(f"LT    {tic:<6} skipped: price {px:.2f} < {MIN_PRICE:g}")
+        return [], f"not analysed (price ${px:.2f} < ${MIN_PRICE:g})"
+    f = fundamentals(tic)
+    mcap = f["market_cap"]
+    if not mcap or mcap < MIN_MARKET_CAP_USD:
+        why = "market cap unknown" if not mcap else f"market cap {usd_short(mcap)} < {usd_short(MIN_MARKET_CAP_USD)}"
+        print(f"LT    {tic:<6} skipped: {why}")
+        return [], f"not analysed ({why})"
+    prev = q("SELECT ts, view, conviction, horizon_months, durable, thesis FROM theses WHERE ticker=? "
+             "ORDER BY ts DESC LIMIT 5", (tic,))
+    prev_txt = "\n".join(f"  {datetime.fromtimestamp(ts, ET):%Y-%m-%d}: {v}, conviction {cv:.2f}, {h} months, "
+                         f"{'durable' if d else 'one-off'} — {th}" for ts, v, cv, h, d, th in prev) or "  none"
+    user = (f"TICKER: {tic}\nCURRENT PRICE: {px:.2f}\n\nFUNDAMENTALS (yfinance):\n{fund_text(f, px)}\n\n"
+            f"OUR EARLIER THESES ON {tic} (newest first):\n{prev_txt}\n\n"
+            f"STEP-1 CLASSIFICATION: {json.dumps(c)}\n\nNEWS ITEM:\n{text[:6000]}")
+    d = None
+    for k in range(2):
+        try:
+            d = extract_json(chat([{"role": "system", "content": LT_PROMPT}, {"role": "user", "content": user}],
+                                  8192), keys=("long_term_view",))
+        except Exception as e:
+            print(f"LT    {tic:<6} LLM error: {e!r}")
+        if d:
+            break
+        time.sleep(3 * (k + 1))
+    if not d:
+        return [], "analysis failed (LLM)"
+    t = normalize_thesis(d)
+    now = time.time()
+    session = market_session(now)
+    if session == "regular":              # the reaction is assumed priced in: track from now
+        base_ts, p0, spy0 = now, px, price(BENCH)
+    else:                                 # off-hours: track from 15 min after the next open
+        base_ts, p0, spy0 = next_open(now) + LT_BASE_DELAY_MIN * 60, None, None
+    post_it = t["view"] == "positive" and t["conviction"] >= LT_POST_CONV
+    tid = q_insert("INSERT INTO theses (ts,ticker,item_id,title,link,event,st_confidence,view,horizon_months,durable,"
+                   "thesis,priced_in,risks,watch_for,conviction,session,base_ts,p0,spy0,fundamentals,posted) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (now, tic, item_id, title, link, event, conf, t["view"], t["horizon"], int(t["durable"]),
+                    t["thesis"], t["priced_in"], json.dumps(t["risks"]), json.dumps(t["watch"]), t["conviction"],
+                    session, base_ts, p0, spy0, json.dumps(f), int(post_it)))
+    rc = running_conviction(tic)
+    q("UPDATE theses SET running_conv=? WHERE id=?", (rc, tid), commit=True)
+    dur = "durable" if t["durable"] else "one-off"
+    print(f"LT    {tic:<6} {t['view']:<8} conv {t['conviction']:.2f} running {rc:.2f} {t['horizon']}m {dur} "
+          f"{'POSTED ' if post_it else ''}{title[:60]}")
+    note = f"{t['view']} (conviction {t['conviction']:.2f}, {t['horizon']} months, {dur}) — {t['thesis'][:300]}"
+    if not post_it:
+        return [], note
+    emb = discord.Embed(title=f"🌱 {tic} — long-term positive · {event}"[:256], url=link or None,
+                        description=(f"**{title[:240]}**\n\n**Thesis:** {t['thesis']}\n"
+                                     f"**Already priced in:** {t['priced_in']}")[:4000], color=0x27ae60)
+    emb.add_field(name="Conviction", value=f"{t['conviction']:.2f} (running {rc:.2f})")
+    emb.add_field(name="Horizon", value=f"{t['horizon']} months · {dur}")
+    emb.add_field(name="Price", value=f"{px:.2f} · cap {usd_short(mcap)}" +
+                  ("" if session == "regular" else "\ntracked from 15 min after the next open"))
+    bullets = lambda xs: "\n".join(f"• {x}" for x in xs)[:1024] or "—"
+    emb.add_field(name="Key risks", value=bullets(t["risks"]), inline=False)
+    emb.add_field(name="Watch for", value=bullets(t["watch"]), inline=False)
+    emb.set_footer(text=f"{src} · {published_ago(pub_ts)} · not investment advice")
+    return [(LT_CHANNEL_ID, emb, item_id)], note
+
+# ---------------- long-term tracking: +1w / +1m / +3m / +6m / +12m vs SPY ----------------
+_last_lt_track = 0.0
+
+def lt_track():
+    """Runs every POLL_SECONDS in a thread. Returns follow-up posts for theses that were posted."""
+    global _last_lt_track
+    now, msgs = time.time(), []
+    # 1) base prices of off-hours theses (15 min after the next open; that day's open if the bot was down)
+    for tid, tic, base_ts in q("SELECT id, ticker, base_ts FROM theses WHERE (p0 IS NULL OR spy0 IS NULL) "
+                               "AND base_ts <= ? AND base_ts > ?", (now, now - 10 * 86400)):
+        if now - base_ts < 3600 and market_session(now) == "regular":
+            p, s = price(tic), price(BENCH)
+        else:
+            day = datetime.fromtimestamp(base_ts, ET).date()
+            p = daily_bars(tic, day, day + timedelta(days=1)).get(day, (None, None))[0]
+            s = daily_bars(BENCH, day, day + timedelta(days=1)).get(day, (None, None))[0]
+        if p and s:
+            q("UPDATE theses SET p0=COALESCE(p0, ?), spy0=COALESCE(spy0, ?) WHERE id=?", (p, s, tid), commit=True)
+    # 2) horizon returns from daily closes (at most every LT_TRACK_EVERY_SEC)
+    if now - _last_lt_track < LT_TRACK_EVERY_SEC:
+        return msgs
+    _last_lt_track = now
+    today, cache = et_today(), {}
+
+    def close_on_or_after(sym, target):
+        """First final daily close on/after target (a day before today, so the close is final)."""
+        if (sym, target) not in cache:
+            bars = daily_bars(sym, target, min(target + timedelta(days=10), today))
+            days = sorted(d for d, (_, c) in bars.items() if c and target <= d < today)
+            cache[(sym, target)] = (days[0], bars[days[0]][1]) if days else (None, None)
+        return cache[(sym, target)]
+
+    for label, days in LT_HORIZONS.items():
+        rows = q("SELECT t.id, t.ticker, t.base_ts, t.p0, t.spy0, t.posted, t.conviction FROM theses t "
+                 "WHERE t.p0 IS NOT NULL AND t.spy0 IS NOT NULL AND t.base_ts + ? * 86400 <= ? AND NOT EXISTS "
+                 "(SELECT 1 FROM lt_checks c WHERE c.thesis_id = t.id AND c.horizon = ?)", (days, now, label))
+        for tid, tic, base_ts, p0, spy0, posted, conv in rows:
+            target = datetime.fromtimestamp(base_ts, ET).date() + timedelta(days=days)
+            d1, p = close_on_or_after(tic, target)
+            _, s = close_on_or_after(BENCH, target)
+            if not (p and s):
+                if today > target + timedelta(days=30):      # delisted / no data: stop retrying
+                    q("INSERT OR IGNORE INTO lt_checks (thesis_id,horizon,days,measured_ts) VALUES (?,?,?,?)",
+                      (tid, label, days, now), commit=True)
+                continue
+            ret, spy_ret = (p / p0 - 1) * 100, (s / spy0 - 1) * 100
+            q("INSERT OR IGNORE INTO lt_checks VALUES (?,?,?,?,?,?,?,?,?,?)",
+              (tid, label, days, d1.isoformat(), p, s, ret, spy_ret, ret - spy_ret, now), commit=True)
+            if posted:
+                start = datetime.fromtimestamp(base_ts, ET).strftime("%Y-%m-%d")
+                msgs.append((LT_CHANNEL_ID, f"{'🟢' if ret - spy_ret > 0 else '🔴'} **{tic}** long-term thesis from "
+                                            f"{start} (conviction {conv:.2f}) after **+{label}**: {ret:+.2f}% "
+                                            f"(**{ret - spy_ret:+.2f}% vs {BENCH}**)", None))
+    return msgs
+
+# ---------------- long-term PAPER portfolio (Alpaca, paper=True) ----------------
+LT_OPEN = "('pending','open','closing')"
+NOT_FILLED_FINAL = ("canceled", "expired", "rejected", "done_for_day")
+
+def lt_trading_state():
+    if not LT_TRADING_ENABLED:
+        return "disabled (LT_TRADING_ENABLED=false)"
     if alpaca is None:
         return "unavailable (Alpaca not configured)"
     if setting("paused") == "1":
-        return "paused (/resume to allow new trades)"
-    if halted_today():
-        return "halted for today (daily loss limit)"
+        return "paused (/resume to allow new buys)"
     return "on"
 
-def enforce_limits(strategy, sym, usd, snap):
-    """Hard limits the LLM can't override. Returns (usd_cap, None, fractionable) or (0, reason, False).
-    The caller turns usd_cap into shares at its order price."""
-    state = trading_state()
-    if state != "on":
-        return 0, f"trading {state}", False
-    if snap["blocked"]:
-        return 0, "Alpaca account is blocked from trading", False
-    if check_daily_loss(snap):
-        return 0, "daily loss limit reached", False
-    held = {p["symbol"] for p in snap["positions"]}
-    rows = open_trade_rows()
-    mine = {t for t, _ in rows}
-    if sym in held or sym in mine:
-        return 0, f"already holding/buying {sym} (max one position per ticker)", False
-    if _open_orders(sym):
-        return 0, f"there is already an open order for {sym}", False
-    if len(held | mine) >= MAX_OPEN_POSITIONS:
-        return 0, f"max open positions ({MAX_OPEN_POSITIONS}) reached", False
-    if strategy == "pre_earnings" and sum(s == "pre_earnings" for _, s in rows) >= MAX_PRE_EARNINGS_POSITIONS:
-        return 0, f"max {MAX_PRE_EARNINGS_POSITIONS} pre-earnings positions reached", False
-    asset = alpaca.get_asset(sym)
-    if ev(asset.asset_class) != "us_equity" or not asset.tradable:      # stocks only: no options/crypto
-        return 0, f"{sym} is not a tradable US stock", False
-    usd = min(usd or 0, MAX_USD_PER_TRADE, snap["available"])            # cash only: no margin
-    if usd < 1:
-        return 0, "no cash available (cash only, no margin)", False
-    return usd, None, bool(getattr(asset, "fractionable", False))
+def lt_open_rows():
+    return q(f"SELECT id, ticker, status, usd, qty, entry_price, thesis_id, entry_ts FROM lt_trades "
+             f"WHERE status IN {LT_OPEN}")
 
-def _open_orders(sym):
-    return alpaca.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym]))
+def sleeve():
+    """The bot's own TOTAL_BUDGET_USD portfolio, tracked in the DB (separate from the rest of the paper account)."""
+    realized = q("SELECT COALESCE(SUM(pnl), 0) FROM lt_trades WHERE status='closed'")[0][0]
+    pos, cost, mkt = [], 0.0, 0.0
+    for tid, sym, status, usd, qty, entry, thesis_id, entry_ts in lt_open_rows():
+        if status == "pending" or not qty or not entry:
+            cost += usd or 0; mkt += usd or 0
+            continue
+        px = latest_price(sym) or entry
+        cost += qty * entry; mkt += qty * px
+        pos.append({"symbol": sym, "qty": qty, "entry": entry, "price": px, "upl": (px - entry) * qty,
+                    "pct": (px / entry - 1) * 100, "entry_ts": entry_ts, "thesis_id": thesis_id})
+    cash = TOTAL_BUDGET_USD + realized - cost
+    return {"cash": cash, "value": cash + mkt, "realized": realized, "positions": pos}
 
-def _submit_ext(sym, qty, side, limit):
-    """Extended-hours order: Alpaca requires LIMIT + time_in_force=day + extended_hours=True."""
-    return alpaca.submit_order(order_data=LimitOrderRequest(
-        symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY, limit_price=limit, extended_hours=True))
+def set_trade_status(thesis_id, status):
+    q("UPDATE theses SET trade_status=? WHERE id=?", (status[:200], thesis_id), commit=True)
 
-def normalize_decision(d):
-    return {"action": "buy" if str(d.get("action", "")).strip().lower() == "buy" else "skip",
-            "usd": max(0.0, to_float(d.get("usd"))),
-            "tp": clamp(to_float(d.get("take_profit_pct")) or 5.0, *TP_RANGE),
-            "sl": clamp(to_float(d.get("stop_loss_pct")) or 3.0, *SL_RANGE),
-            "days": int(clamp(round(to_float(d.get("max_hold_days")) or 3), *HOLD_RANGE)),
-            "reason": str(d.get("reason") or "").strip()[:500] or "(no reason given)"}
+def lt_mark_start():
+    """Remember when the portfolio started and SPY's price then (for the buy & hold comparison)."""
+    if setting("lt_start") is None:
+        spy = price(BENCH)
+        if spy:
+            set_setting("lt_start", json.dumps({"ts": time.time(), "spy": spy}))
 
-def ask_trade(strategy, sym, px, context, snap):
-    pos = "\n".join(f"  {p['symbol']}: {p['qty']:g} sh, entry {p['entry']:.2f}, now {p['price']:.2f} "
-                    f"({p['uplpc']:+.1f}%)" for p in snap["positions"]) or "  none"
-    user = (f"STRATEGY: {strategy}\nTICKER: {sym}\nCURRENT PRICE: {px:.2f}\n\n{context}\n\n"
-            f"ACCOUNT: ${snap['available']:,.2f} cash available (no margin), equity ${snap['equity']:,.2f}, "
-            f"today's P&L {snap['day_pl']:+,.2f} USD\nOPEN POSITIONS:\n{pos}")
-    out = chat([{"role": "system", "content": TRADE_PROMPT}, {"role": "user", "content": user[:9000]}], 4096)
-    d = extract_json(out, keys=("action",))
-    if not d:
-        raise ValueError("LLM returned no usable trade JSON")
-    return normalize_decision(d)
+def lt_buys():
+    """Regular hours only: buy recent positive theses with conviction >= LT_BUY_CONV, equal weight."""
+    if lt_trading_state() != "on":
+        return
+    cands = q("SELECT id, ticker, conviction FROM theses WHERE view='positive' AND conviction >= ? AND ts > ? "
+              "AND trade_status IS NULL ORDER BY ts", (LT_BUY_CONV, time.time() - LT_BUY_MAX_AGE_DAYS * 86400))
+    for tid, tic, conv in cands:
+        sym = alpaca_symbol(tic)
+        rows = lt_open_rows()
+        if any(r[1] == sym for r in rows):
+            set_trade_status(tid, "held")         # already in the portfolio (a new thesis extends the horizon)
+            continue
+        rc = running_conviction(tic) or 0.0
+        if rc < LT_SELL_CONV:
+            set_trade_status(tid, f"skipped: running conviction {rc:.2f} < {LT_SELL_CONV}")
+            continue
+        if len(rows) >= LT_MAX_POSITIONS:
+            set_trade_status(tid, f"skipped: portfolio full ({LT_MAX_POSITIONS} positions)")
+            post(f"⏭️ Not buying **{sym}** (conviction {conv:.2f}): portfolio full ({LT_MAX_POSITIONS} positions).")
+            continue
+        lt_buy(tid, sym, conv, rc)
 
-def log_decision(strategy, ticker, status, note=None, dec=None, px=None, alert_id=None, item_id=None,
-                 execute_after=None):
-    d = dec or {}
-    did = q_insert("INSERT INTO decisions (ts,strategy,ticker,alert_id,item_id,action,usd,take_profit_pct,"
-                   "stop_loss_pct,max_hold_days,reason,price,status,note,execute_after) "
-                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (time.time(), strategy, ticker, alert_id, item_id, d.get("action"), d.get("usd"), d.get("tp"),
-                    d.get("sl"), d.get("days"), d.get("reason"), px, status, note, execute_after))
-    print(f"[trade] decision #{did} {strategy:<13} {ticker:<6} {status}: {note or d.get('reason') or ''}"[:220])
-    return did
-
-def finish_decision(did, status, note=None):
-    q("UPDATE decisions SET status=?, note=? WHERE id=?", (status, note, did), commit=True)
-    print(f"[trade] decision #{did} -> {status}{': ' + note if note else ''}"[:220])
-
-def trade_on_alert(alert_id, item_id, tic, c):
-    """Pool task after a notified bullish alert: ask the LLM for a trade, then place or queue it."""
-    strategy = "post_earnings" if str(c.get("earnings_beat")).lower() == "true" else "news"
-    sym = tic.replace("-", ".")
-    base = {"alert_id": alert_id, "item_id": item_id}
-    try:
-        state = trading_state()
-        if state != "on":
-            log_decision(strategy, sym, "skipped", note=f"trading {state}", **base); return
-        clock = market_clock()
-        if clock is None:
-            log_decision(strategy, sym, "skipped", note="Alpaca market clock unreachable — not trading", **base)
-            return
-        snap = account_snapshot()
-        if check_daily_loss(snap):
-            log_decision(strategy, sym, "skipped", note="daily loss limit reached", **base); return
-        px = latest_price(sym)
-        if not px:
-            log_decision(strategy, sym, "skipped", note="no price", **base); return
-        row = q("SELECT text, analysis FROM items WHERE id=?", (item_id,))
-        ctx = f"NEWS ITEM:\n{row[0][0]}\nNEWS CLASSIFICATION: {row[0][1]}" if row else f"NEWS: {json.dumps(c)}"
-        ext = ext_session_now(clock)
-        ctx += ("\nMARKET SESSION: regular hours (bracket order)" if is_open_now(clock) else
-                f"\nMARKET SESSION: {ext} extended hours — a LIMIT order at the ask + {EXT_LIMIT_BUFFER_PCT:g}%; "
-                "no bracket legs (the bot watches take-profit/stop-loss itself); liquidity is thinner" if ext else
-                "\nMARKET SESSION: closed — the order would be sent at the next regular open")
-        dec = ask_trade(strategy, sym, px, ctx, snap)
-        if dec["action"] != "buy":
-            log_decision(strategy, sym, "skipped", note="LLM: skip", dec=dec, px=px, **base)
-            post(f"🤖 No trade on **{sym}** ({strategy}): {dec['reason']}")
-            return
-        if is_open_now(clock) or ext:     # regular hours, or an allowed extended session: place it now
-            execute_decision(log_decision(strategy, sym, "approved", dec=dec, px=px, **base))
-        else:                             # off-hours: decided now, executed at the next open
-            log_decision(strategy, sym, "queued", dec=dec, px=px, execute_after=clock["next_open"], **base)
-            when = datetime.fromtimestamp(clock["next_open"], ET).strftime("%a %H:%M ET")
-            post(f"⏳ Queued **BUY {sym}** (~${min(dec['usd'], MAX_USD_PER_TRADE):,.0f}, {strategy}) for the next "
-                 f"open ({when}):\n> {dec['reason']}")
-    except Exception as e:
-        print(f"[trade] {sym}: error {e!r}")
-        log_decision(strategy, sym, "error", note=repr(e)[:300], **base)
-
-def _not_buying(did, strategy, sym, status, why, announce=True):
-    finish_decision(did, status, why)
-    if announce and strategy != "pre_earnings":      # pre-earnings posts its own daily summary
-        post(f"{'⛔' if status == 'blocked' else '⏭️'} Not buying **{sym}** ({strategy}): {why}")
-    return status, why
-
-def execute_decision(did, gap_check=False):
-    """Fresh clock check + hard limits, then the order: a bracket order in regular hours, or — when
-    EXTENDED_HOURS_TRADING is on and we're in an allowed session — an extended-hours limit order.
-    Returns (status, note)."""
-    strategy, sym, usd, tp, sl, days, reason, dpx = q(
-        "SELECT strategy, ticker, usd, take_profit_pct, stop_loss_pct, max_hold_days, reason, price "
-        "FROM decisions WHERE id=?", (did,))[0]
+def lt_buy(tid, sym, conv, rc):
     with trade_lock:
         try:
-            clock = market_clock(max_age=0)          # never send an order without a fresh clock from Alpaca
-            if is_open_now(clock):
-                session = "regular"
-            else:                                    # pre-earnings is regular-hours only
-                session = ext_session_now(clock) if strategy != "pre_earnings" else None
-            if not session:
-                why = "market is closed (Alpaca clock)" if clock else "Alpaca clock unreachable"
-                if strategy == "pre_earnings":       # pre-earnings is never moved to the next open
-                    finish_decision(did, "skipped", why)
-                    return "skipped", why
-                q("UPDATE decisions SET status='queued', execute_after=COALESCE(?, execute_after, ?) WHERE id=?",
-                  (clock["next_open"] if clock else None, time.time(), did), commit=True)
-                print(f"[trade] decision #{did} {sym}: {why} — order not sent, stays queued")
-                return "queued", why
-            snap = account_snapshot()
-            args = (did, strategy, sym, usd, tp, sl, days, reason, dpx, gap_check, snap)
-            return _buy_bracket(*args) if session == "regular" else _buy_extended(*args, session)
+            if not is_open_now(market_clock(max_age=0)):     # fresh clock before any order
+                return                                        # stays a candidate for the next tick
+            sl = sleeve()
+            usd = min(sl["value"] / LT_MAX_POSITIONS, sl["cash"])
+            a = alpaca.get_account()
+            nmbp = fnum(getattr(a, "non_marginable_buying_power", None))
+            acct = min(fnum(a.cash) or 0.0, nmbp if nmbp is not None else 1e18)   # cash only, no margin
+            usd = math.floor(min(usd, acct) * 100) / 100
+            if usd < 1:
+                set_trade_status(tid, "skipped: no cash in the portfolio")
+                post(f"⏭️ Not buying **{sym}**: no cash left in the ${TOTAL_BUDGET_USD:,.0f} portfolio.")
+                return
+            asset = alpaca.get_asset(sym)
+            if ev(asset.asset_class) != "us_equity" or not asset.tradable:
+                set_trade_status(tid, "skipped: not a tradable US stock")
+                return
+            px = latest_price(sym)
+            if getattr(asset, "fractionable", False):
+                req, size = MarketOrderRequest(symbol=sym, notional=usd, side=OrderSide.BUY,
+                                               time_in_force=TimeInForce.DAY), f"${usd:,.2f}"
+            else:
+                n = math.floor(usd / px) if px else 0
+                if n < 1:
+                    set_trade_status(tid, f"skipped: not fractionable and 1 share > ${usd:,.2f}")
+                    post(f"⏭️ Not buying **{sym}**: not fractionable and one share costs more than ${usd:,.2f}.")
+                    return
+                req, size = MarketOrderRequest(symbol=sym, qty=n, side=OrderSide.BUY,
+                                               time_in_force=TimeInForce.DAY), f"{n} share(s)"
+            order = alpaca.submit_order(order_data=req)
+            q_insert("INSERT INTO lt_trades (thesis_id,ticker,status,usd,order_id,submitted_ts) VALUES (?,?,?,?,?,?)",
+                     (tid, sym, "pending", usd, str(order.id), time.time()))
+            set_trade_status(tid, "bought")
+            th = q("SELECT thesis, horizon_months FROM theses WHERE id=?", (tid,))[0]
+            print(f"[lt] BUY {sym} {size} (thesis #{tid}, conviction {conv:.2f}, running {rc:.2f})")
+            at = f" @ ~{px:.2f}" if px else ""
+            post(f"🛒 **BUY {sym}** {size} (paper market order){at} · conviction {conv:.2f} (running {rc:.2f}) · "
+                 f"horizon {th[1]} months{thesis_ref(tid)}\n> {th[0][:400]}")
         except APIError as e:
-            why = f"Alpaca error: {e}"
-        except Exception as e:
-            why = f"error: {e!r}"
-        finish_decision(did, "error", why[:300])
-        post(f"⚠️ Order for **{sym}** ({strategy}) failed: {why[:300]}")
-        return "error", why
+            set_trade_status(tid, f"skipped: Alpaca error {e}")
+            print(f"[lt] buy {sym} failed: {e}")
+            post(f"⚠️ Buy **{sym}** failed (Alpaca): {str(e)[:300]}")
 
-def _buy_bracket(did, strategy, sym, usd, tp, sl, days, reason, dpx, gap_check, snap):
-    """Regular hours: market buy + take-profit limit + stop-loss (GTC), whole shares."""
-    px = alpaca_last_trade(sym)                      # order prices come from Alpaca only
-    if not px:
-        return _not_buying(did, strategy, sym, "skipped", "no Alpaca price")
-    if gap_check and dpx and px > dpx * (1 + QUEUED_MAX_GAP_PCT / 100):
-        return _not_buying(did, strategy, sym, "skipped", f"price {px:.2f} is {(px / dpx - 1) * 100:+.1f}% above "
-                           f"{dpx:.2f} at decision time (limit {QUEUED_MAX_GAP_PCT:g}%)")
-    usd_cap, why, _ = enforce_limits(strategy, sym, usd, snap)
-    if why:
-        return _not_buying(did, strategy, sym, "blocked", why)
-    qty = math.floor(usd_cap / px)                   # bracket orders need whole shares
-    if qty < 1:
-        return _not_buying(did, strategy, sym, "blocked", f"${usd_cap:,.0f} buys less than one share at {px:.2f}")
-    tp_px, sl_px = round_px(px * (1 + tp / 100)), round_px(px * (1 - sl / 100))
-    order = alpaca.submit_order(order_data=MarketOrderRequest(
-        symbol=sym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.GTC,
-        order_class=OrderClass.BRACKET, take_profit=TakeProfitRequest(limit_price=tp_px),
-        stop_loss=StopLossRequest(stop_price=sl_px)))
-    q_insert("INSERT INTO trades (decision_id,strategy,ticker,qty,orig_qty,order_id,status,submitted_ts,tp_price,"
-             "sl_price,max_hold_days,reason,session,entry_type,managed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-             (did, strategy, sym, qty, qty, str(order.id), "pending", time.time(), tp_px, sl_px, days, reason,
-              "regular", "bracket", 0))
-    finish_decision(did, "executed", f"bracket buy {qty} @ ~{px:.2f} (TP {tp_px}, SL {sl_px}), order {order.id}")
-    post(f"🟢 **BUY {qty} {sym}** @ ~{px:.2f} (≈${qty * px:,.0f}) · strategy **{strategy}** · "
-         f"TP {tp_px:.2f} (+{tp:g}%) / SL {sl_px:.2f} (−{sl:g}%) · max {days}d\n> {reason}")
-    return "executed", f"bought {qty} @ ~{px:.2f}"
-
-def _buy_extended(did, strategy, sym, usd, tp, sl, days, reason, dpx, gap_check, snap, session):
-    """Extended hours: LIMIT buy at the Alpaca ask + EXT_LIMIT_BUFFER_PCT, day, extended_hours=True.
-    No bracket legs: the bot watches take-profit/stop-loss itself. Unfilled after EXT_FILL_TIMEOUT_MIN
-    -> cancelled in sync_trades()."""
-    bid, ask = alpaca_quote(sym, session)
-    if not ask:                                      # fallback: last trade (then the spread can't be checked)
-        ask = alpaca_last_trade(sym, session)
-    if not (bid and ask):
-        return _not_buying(did, strategy, sym, "skipped",
-                           f"no two-sided Alpaca quote in the {session} session, so the spread can't be checked")
-    spread = (ask - bid) / ((ask + bid) / 2) * 100
-    if spread > EXT_MAX_SPREAD_PCT:
-        return _not_buying(did, strategy, sym, "skipped",
-                           f"bid/ask spread {spread:.2f}% > {EXT_MAX_SPREAD_PCT:g}% ({session} session)")
-    if gap_check and dpx and ask > dpx * (1 + QUEUED_MAX_GAP_PCT / 100):
-        return _not_buying(did, strategy, sym, "skipped", f"ask {ask:.2f} is {(ask / dpx - 1) * 100:+.1f}% above "
-                           f"{dpx:.2f} at decision time (limit {QUEUED_MAX_GAP_PCT:g}%)")
-    usd_cap, why, fractionable = enforce_limits(strategy, sym, usd, snap)
-    if why:
-        return _not_buying(did, strategy, sym, "blocked", why)
-    limit = round_px(ask * (1 + EXT_LIMIT_BUFFER_PCT / 100))
-    order, qty, kind = None, None, "whole shares"
-    if fractionable:
-        qty = math.floor(usd_cap / limit * 1e6) / 1e6
-        try:
-            order, kind = _submit_ext(sym, qty, OrderSide.BUY, limit), "fractional"
-        except APIError as e:
-            print(f"[trade] {sym}: fractional extended-hours order rejected ({e}) — trying whole shares")
-    if order is None:
-        qty = max(1, math.floor(usd_cap / limit))
-        budget = min(MAX_USD_PER_TRADE, snap["available"])
-        if qty * limit > budget:
-            return _not_buying(did, strategy, sym, "skipped",
-                               f"{'fractional order rejected' if fractionable else 'not fractionable'} and "
-                               f"{qty} share(s) at {limit:.2f} = ${qty * limit:,.0f} > ${budget:,.0f} budget")
-        order = _submit_ext(sym, qty, OrderSide.BUY, limit)
-    tp_px, sl_px = round_px(limit * (1 + tp / 100)), round_px(limit * (1 - sl / 100))   # reset from the fill
-    q_insert("INSERT INTO trades (decision_id,strategy,ticker,qty,orig_qty,order_id,status,submitted_ts,tp_price,"
-             "sl_price,max_hold_days,reason,session,entry_type,managed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-             (did, strategy, sym, qty, qty, str(order.id), "pending", time.time(), tp_px, sl_px, days, reason,
-              session, "ext_limit", 1))
-    finish_decision(did, "executed", f"{session} limit buy {qty:g} @ {limit} ({kind}, spread {spread:.2f}%), "
-                                     f"order {order.id}")
-    post(f"🌙 **BUY {qty:g} {sym}** limit {limit:.2f} ({session} session, ≈${qty * limit:,.0f}) · strategy "
-         f"**{strategy}** · TP +{tp:g}% / SL −{sl:g}% watched by the bot · max {days}d · cancelled if not filled "
-         f"in {EXT_FILL_TIMEOUT_MIN:g} min\n> {reason}")
-    return "executed", f"{session} limit buy {qty:g} @ {limit}"
-
-def run_queued():
-    """At the open: execute buys that were decided off-hours (within QUEUE_WINDOW_MIN of the open)."""
+def lt_sells():
+    """Regular hours only: sell when a negative thesis arrived after the buy, the running conviction fell
+    below LT_SELL_CONV, or the horizon ended (the latest positive thesis since the buy can extend it)."""
     now = time.time()
-    for did, ea, sym in q("SELECT id, execute_after, ticker FROM decisions WHERE status='queued' "
-                          "AND execute_after <= ?", (now,)):
-        if now > ea + QUEUE_WINDOW_MIN * 60:
-            why = f"not executed within {QUEUE_WINDOW_MIN} min of the open (bot down or error)"
-            finish_decision(did, "expired", why)
-            post(f"⌛ Queued buy **{sym}** expired: {why}")
+    for trade_id, sym, status, usd, qty, entry, thesis_id, entry_ts in lt_open_rows():
+        if status != "open" or not qty:
             continue
-        execute_decision(did, gap_check=True)
+        tic = yf_symbol(sym)
+        t0 = (q("SELECT ts FROM theses WHERE id=?", (thesis_id,)) or [[entry_ts or now]])[0][0]
+        why = None
+        if q("SELECT 1 FROM theses WHERE ticker=? AND view='negative' AND ts > ? LIMIT 1", (tic, t0)):
+            why = "negative thesis"
+        else:
+            rc = running_conviction(tic)
+            ends = [ts + h * 30.44 * 86400 for ts, h in
+                    q("SELECT ts, horizon_months FROM theses WHERE ticker=? AND view='positive' AND ts >= ?", (tic, t0))]
+            if rc is not None and rc < LT_SELL_CONV:
+                why = f"running conviction {rc:.2f} < {LT_SELL_CONV}"
+            elif ends and now >= max(ends):
+                why = "horizon ended"
+        if why:
+            lt_sell(trade_id, sym, qty, why)
 
-NOT_FILLED_FINAL = ("canceled", "expired", "rejected", "done_for_day")
+def lt_sell(trade_id, sym, qty, why):
+    with trade_lock:
+        try:
+            if not is_open_now(market_clock(max_age=0)):
+                return
+            o = alpaca.submit_order(order_data=MarketOrderRequest(symbol=sym, qty=qty, side=OrderSide.SELL,
+                                                                  time_in_force=TimeInForce.DAY))
+            q("UPDATE lt_trades SET status='closing', exit_order_id=?, exit_reason=? WHERE id=?",
+              (str(o.id), why, trade_id), commit=True)
+            print(f"[lt] SELL {qty:g} {sym}: {why} (order {o.id})")
+        except APIError as e:
+            print(f"[lt] sell {sym} ({why}) failed, retrying next tick: {e}")
+            post_error_once((trade_id, "sell", str(e)[:80]),
+                            f"⚠️ Sell **{sym}** ({why}) failed (Alpaca): {str(e)[:300]} — retrying every minute")
 
-def close_trade(tid, exit_px, exit_ts, why, exit_session=None):
-    strategy, sym, qty, orig_qty, entry, entry_ts, partial, session = q(
-        "SELECT strategy, ticker, qty, orig_qty, entry_price, entry_ts, partial_pnl, session FROM trades WHERE id=?",
-        (tid,))[0]
-    exit_px = exit_px or alpaca_last_trade(sym) or entry
-    entry = entry or exit_px
+def close_lt(trade_id, exit_px, exit_ts, why=None):
+    sym, qty, entry, usd, entry_ts, spy0, reason, thesis_id = q(
+        "SELECT ticker, qty, entry_price, usd, entry_ts, spy_entry, exit_reason, thesis_id FROM lt_trades WHERE id=?",
+        (trade_id,))[0]
+    why = why or reason or "sold"
+    exit_px = exit_px or latest_price(sym) or entry
     exit_ts = exit_ts or time.time()
-    pnl = (exit_px - entry) * qty + (partial or 0)              # + any earlier partially filled exit
-    pct = pnl / (entry * (orig_qty or qty)) * 100
-    exit_session = exit_session or trading_session(exit_ts) or "regular"
-    q("UPDATE trades SET status='closed', exit_ts=?, exit_price=?, exit_reason=?, pnl=?, pnl_pct=?, spy_exit=?, "
-      "exit_session=? WHERE id=?", (exit_ts, exit_px, why, pnl, pct, price(BENCH), exit_session, tid), commit=True)
-    held = (exit_ts - entry_ts) / 3600 if entry_ts else 0
-    held_s = f"{held:.1f}h" if held < 48 else f"{held / 24:.1f}d"
-    print(f"[trade] closed #{tid} {sym}: {EXIT_LABELS.get(why, why)}, {pnl:+.2f} USD ({pct:+.2f}%)")
-    post(f"{'🟢' if pnl >= 0 else '🔴'} **SELL {qty:g} {sym}** @ {exit_px:.2f} — {EXIT_LABELS.get(why, why)}"
-         f"{'' if exit_session == 'regular' else f' ({exit_session} session)'} · P&L **{pnl:+,.2f} USD ({pct:+.2f}%)**"
-         f" · strategy **{strategy}** · entry {session or 'regular'} · held {held_s}")
+    pnl = (exit_px - entry) * qty
+    pct = pnl / (usd or entry * qty) * 100
+    spy1 = price(BENCH)
+    q("UPDATE lt_trades SET status='closed', exit_ts=?, exit_price=?, exit_reason=?, spy_exit=?, pnl=?, pnl_pct=? "
+      "WHERE id=?", (exit_ts, exit_px, why, spy1, pnl, pct, trade_id), commit=True)
+    vs = f" · vs {BENCH} {pct - (spy1 / spy0 - 1) * 100:+.2f}%" if spy0 and spy1 else ""
+    held = (exit_ts - entry_ts) / 86400 if entry_ts else 0
+    print(f"[lt] closed {sym}: {why}, {pnl:+.2f} USD ({pct:+.2f}%)")
+    rc = running_conviction(yf_symbol(sym))
+    rc_s = f"{rc:.2f}" if rc is not None else "-"
+    post(f"{'🟢' if pnl >= 0 else '🔴'} **SELL {qty:.6g} {sym}** @ {exit_px:.2f} (≈${qty * exit_px:,.2f}) — {why} · "
+         f"P&L **{pnl:+,.2f} USD ({pct:+.2f}%)**{vs} · held {held:.0f} days · running conviction {rc_s}"
+         f"{thesis_ref(thesis_id)}")
 
-def _cancel_and_get(oid):
-    """Cancel an order and wait (max ~3 s) until Alpaca reports a final status. Returns the order."""
-    try:
-        alpaca.cancel_order_by_id(oid)
-    except APIError:
-        pass                              # already filled / cancelled
-    o = alpaca.get_order_by_id(oid)
-    for _ in range(6):
-        if ev(o.status) in NOT_FILLED_FINAL + ("filled",):
-            break
-        time.sleep(0.5)
-        o = alpaca.get_order_by_id(oid)
-    return o
-
-def _set_open(tid, sym, o, managed, note=""):
-    """A buy (fully or partly) filled: open the trade; bot-watched trades get TP/SL from the real fill."""
-    entry, qty = fnum(o.filled_avg_price), fnum(o.filled_qty)
-    tp_px = sl_px = None
-    if managed and entry:
-        r = q("SELECT d.take_profit_pct, d.stop_loss_pct FROM trades t JOIN decisions d ON d.id=t.decision_id "
-              "WHERE t.id=?", (tid,))
-        if r and r[0][0] and r[0][1]:
-            tp_px, sl_px = round_px(entry * (1 + r[0][0] / 100)), round_px(entry * (1 - r[0][1] / 100))
-    q("UPDATE trades SET status='open', entry_ts=?, entry_price=?, qty=?, orig_qty=?, spy_entry=?, "
-      "tp_price=COALESCE(?, tp_price), sl_price=COALESCE(?, sl_price) WHERE id=?",
-      (_epoch(o.filled_at) or time.time(), entry, qty, qty, price(BENCH), tp_px, sl_px, tid), commit=True)
-    print(f"[trade] filled: bought {qty:g} {sym} @ {entry:.2f} (trade #{tid}){note}")
-
-def sync_trades():
-    """Record buy fills, cancel extended-hours limit orders that didn't fill in time, record exits
-    (bracket legs or bot-sent exit orders) and retry exit orders that timed out."""
-    rows = q("SELECT id, ticker, order_id, status, qty, exit_order_id, entry_type, managed, submitted_ts, "
-             f"exit_intent, exit_submitted_ts, exit_session, entry_price FROM trades WHERE status IN {OPEN_STATUSES}")
+def lt_sync():
+    """Record buy fills and sell fills; positions sold outside the bot are closed in the DB."""
+    rows = q("SELECT id, ticker, status, order_id, exit_order_id FROM lt_trades WHERE status IN " + LT_OPEN)
     if not rows:
         return
     held = {p.symbol for p in alpaca.get_all_positions()}
-    timeout = EXT_FILL_TIMEOUT_MIN * 60
-    now = time.time()
-    for (tid, sym, oid, status, qty, exit_oid, entry_type, managed, sub_ts, intent, exit_ts0, exit_ses,
-         entry) in rows:
+    for trade_id, sym, status, oid, exit_oid in rows:
         try:
             if status == "pending":
                 o = alpaca.get_order_by_id(oid)
-                timed_out = entry_type == "ext_limit" and now > (sub_ts or now) + timeout
-                if timed_out and ev(o.status) not in NOT_FILLED_FINAL + ("filled",):
-                    o = _cancel_and_get(oid)
+                st, filled = ev(o.status), fnum(o.filled_qty) or 0
+                if st == "filled" or (st in NOT_FILLED_FINAL and filled > 0):
+                    entry = fnum(o.filled_avg_price)
+                    q("UPDATE lt_trades SET status='open', qty=?, entry_price=?, usd=?, entry_ts=?, spy_entry=? "
+                      "WHERE id=?", (filled, entry, filled * entry, _epoch(o.filled_at) or time.time(), price(BENCH),
+                                     trade_id), commit=True)
+                    print(f"[lt] filled: {filled:g} {sym} @ {entry:.2f}")
+                    tid = q("SELECT thesis_id FROM lt_trades WHERE id=?", (trade_id,))[0][0]
+                    part = "" if st == "filled" else f" — partial fill, rest {st}"
+                    post(f"✅ Filled: bought **{filled:.6g} {sym}** @ {entry:.2f} (${filled * entry:,.2f}){part}"
+                         f"{thesis_ref(tid)}")
+                elif st in NOT_FILLED_FINAL:
+                    q("UPDATE lt_trades SET status='cancelled', exit_reason=? WHERE id=?", (f"buy {st}", trade_id),
+                      commit=True)
+                    post(f"❌ Buy **{sym}** {st} — no position opened.")
+            elif status == "closing":
+                o = alpaca.get_order_by_id(exit_oid)
                 st, filled = ev(o.status), fnum(o.filled_qty) or 0
                 if st == "filled":
-                    _set_open(tid, sym, o, managed)
+                    close_lt(trade_id, fnum(o.filled_avg_price), _epoch(o.filled_at))
                 elif st in NOT_FILLED_FINAL:
-                    label = f"not filled within {EXT_FILL_TIMEOUT_MIN:g} min, cancelled" if timed_out else st
-                    if filled > 0:
-                        _set_open(tid, sym, o, managed, note=f" — partial fill, rest {label}")
-                        post(f"🌗 Buy **{sym}**: {filled:g} shares filled, the rest was {label}.")
-                    else:
-                        q("UPDATE trades SET status='cancelled', exit_reason=? WHERE id=?", (f"buy {label}", tid),
-                          commit=True)
-                        print(f"[trade] buy order for {sym} {label} (trade #{tid})")
-                        post(f"❌ Buy **{sym}** ({entry_type or 'bracket'}) {label} — no position opened.")
-                continue                  # exits are checked from the next tick on
-            if exit_oid:                  # an exit order the bot sent (max-hold, or bot-watched TP/SL)
-                eo = alpaca.get_order_by_id(exit_oid)
-                timed_out = exit_ses not in (None, "regular") and now > (exit_ts0 or now) + timeout
-                if timed_out and ev(eo.status) not in NOT_FILLED_FINAL + ("filled",):
-                    eo = _cancel_and_get(exit_oid)
-                st, filled = ev(eo.status), fnum(eo.filled_qty) or 0
-                if st == "filled":
-                    close_trade(tid, fnum(eo.filled_avg_price), _epoch(eo.filled_at), intent or "max_hold", exit_ses)
-                elif st in NOT_FILLED_FINAL:      # back to 'open': manage_exits() retries next tick
-                    label = f"not filled within {EXT_FILL_TIMEOUT_MIN:g} min, cancelled" if timed_out else st
-                    if filled > 0 and entry:
-                        px = fnum(eo.filled_avg_price) or entry
-                        q("UPDATE trades SET partial_pnl=COALESCE(partial_pnl,0)+?, qty=qty-? WHERE id=?",
-                          ((px - entry) * filled, filled, tid), commit=True)
-                    q("UPDATE trades SET status='open', exit_order_id=NULL, exit_intent=NULL, exit_session=NULL "
-                      "WHERE id=?", (tid,), commit=True)
-                    print(f"[trade] exit ({intent}) for {sym} {label}"
-                          f"{f', {filled:g} sold' if filled else ''} — will retry")
-                    post(f"⌛ Sell **{sym}** ({EXIT_LABELS.get(intent, intent)}, {exit_ses} session) {label}"
-                         f"{f' after selling {filled:g}' if filled else ''} — retrying.")
-                continue
-            o = alpaca.get_order_by_id(oid, filter=GetOrderByIdRequest(nested=True))
-            exit_o, why = None, None
-            for leg in (o.legs or []):    # bracket take-profit / stop-loss legs (regular hours)
-                if ev(leg.status) == "filled":
-                    kind = ev(getattr(leg, "order_type", None) or getattr(leg, "type", None))
-                    exit_o, why = leg, ("take_profit" if kind == "limit" else "stop_loss")
-            if exit_o is not None:
-                close_trade(tid, fnum(exit_o.filled_avg_price), _epoch(exit_o.filled_at), why, "regular")
-            elif sym not in held:
-                close_trade(tid, None, None, "external")
+                    if filled > 0:        # partly sold: book that part as its own closed row, keep the rest
+                        r = q("SELECT thesis_id, qty, entry_price, entry_ts, spy_entry, exit_reason FROM lt_trades "
+                              "WHERE id=?", (trade_id,))[0]
+                        part = q_insert("INSERT INTO lt_trades (thesis_id,ticker,status,usd,qty,entry_price,entry_ts,"
+                                        "spy_entry,exit_reason) VALUES (?,?,?,?,?,?,?,?,?)",
+                                        (r[0], sym, "closing", filled * r[2], filled, r[2], r[3], r[4], r[5]))
+                        close_lt(part, fnum(o.filled_avg_price), _epoch(o.filled_at))
+                        q("UPDATE lt_trades SET qty=qty-?, usd=(qty-?)*entry_price WHERE id=?",
+                          (filled, filled, trade_id), commit=True)
+                    q("UPDATE lt_trades SET status='open', exit_order_id=NULL WHERE id=?", (trade_id,), commit=True)
+                    print(f"[lt] sell {sym} {st} — retrying next tick")
+            elif status == "open" and sym not in held:
+                close_lt(trade_id, None, None, "closed outside the bot")
         except APIError as e:
-            print(f"[trade] sync {sym}: Alpaca error {e}")
+            print(f"[lt] sync {sym}: Alpaca error {e}")
+            post_error_once((trade_id, "sync", str(e)[:80]), f"⚠️ Order status for **{sym}** failed (Alpaca): "
+                                                             f"{str(e)[:300]} — retrying every minute")
         except Exception as e:
-            print(f"[trade] sync {sym}: {e!r}")
+            print(f"[lt] sync {sym}: {e!r}")
 
-def manage_exits(clock):
-    """Exits the bot sends itself. Max-hold for every trade. Take-profit/stop-loss for trades without
-    bracket legs (entered in extended hours) and — in extended sessions — for all trades, because bracket
-    legs only work in regular hours. Regular hours: market sell. Extended (enabled + allowed session):
-    limit sell at the bid - EXT_LIMIT_BUFFER_PCT, retried after EXT_FILL_TIMEOUT_MIN if unfilled."""
-    regular = is_open_now(clock)
-    session = "regular" if regular else ext_session_now(clock)
-    if not session:
-        return                            # market closed, or extended hours not allowed now
-    now = time.time()
-    for tid, sym, entry_ts, days, managed, tp_px, sl_px, qty in q(
-            "SELECT id, ticker, entry_ts, max_hold_days, managed, tp_price, sl_price, qty FROM trades "
-            "WHERE status='open' AND entry_ts IS NOT NULL"):
-        why = "max_hold" if now >= entry_ts + (days or 1) * 86400 else None
-        if why is None and (managed or not regular):
-            bid, _ = alpaca_quote(sym, session)
-            ref = bid or alpaca_last_trade(sym, session)
-            if ref and tp_px and ref >= tp_px:
-                why = "take_profit"
-            elif ref and sl_px and ref <= sl_px:
-                why = "stop_loss"
-        if why:
-            submit_exit(tid, sym, qty, why, session)
-
-def submit_exit(tid, sym, qty, why, session):
-    with trade_lock:
-        try:
-            clock = market_clock(max_age=0)              # fresh clock before any order
-            now_session = "regular" if is_open_now(clock) else ext_session_now(clock)
-            if now_session != session:
-                return                                   # session changed since the check: next tick
-            for o in _open_orders(sym):                  # bracket legs reserve the shares: cancel first
-                try:
-                    alpaca.cancel_order_by_id(o.id)
-                except APIError:
-                    pass                                 # the other bracket leg is cancelled with it
-            for _ in range(10):
-                if not _open_orders(sym):
-                    break
-                time.sleep(0.5)
-            q("UPDATE trades SET managed=1 WHERE id=?", (tid,), commit=True)   # no legs now: bot watches TP/SL
-            if session == "regular":
-                o, kind = alpaca.close_position(sym), "market sell"
-            else:
-                bid, _ = alpaca_quote(sym, session)
-                ref = bid or alpaca_last_trade(sym, session)
-                if not ref:
-                    print(f"[trade] {EXIT_LABELS[why]} for {sym}: no Alpaca bid/price in the {session} session, "
-                          "retrying next tick")
-                    return
-                lim = round_px(ref * (1 - EXT_LIMIT_BUFFER_PCT / 100))
-                o, kind = _submit_ext(sym, qty, OrderSide.SELL, lim), f"limit sell {qty:g} @ {lim:.2f} ({session})"
-            q("UPDATE trades SET status='closing', exit_order_id=?, exit_intent=?, exit_submitted_ts=?, "
-              "exit_session=? WHERE id=?", (str(o.id), why, time.time(), session, tid), commit=True)
-            print(f"[trade] {EXIT_LABELS[why]} for {sym}: {kind} sent (order {o.id})")
-        except APIError as e:
-            print(f"[trade] exit ({why}) for {sym} failed, retrying next tick: {e}")
-
-# ---- pre-earnings ----
-def _finnhub(path, **params):
-    r = requests.get(f"https://finnhub.io/api/v1/{path}", params={**params, "token": FINNHUB_KEY}, timeout=20)
-    r.raise_for_status()
-    return r.json()
-
-def earnings_calendar(start, end):
-    """Reports between start and end: [{symbol, date, timing, eps_est, rev_est, source}].
-    None if no data source is configured."""
-    if FINNHUB_KEY:
-        out = []
-        for e in _finnhub("calendar/earnings", **{"from": start.isoformat(), "to": end.isoformat()}).get(
-                "earningsCalendar") or []:
-            sym = str(e.get("symbol") or "").upper()
-            if not re.fullmatch(r"[A-Z]{1,5}", sym):
-                continue                  # US common stock symbols only
-            if PRE_EARNINGS_WATCHLIST and sym not in PRE_EARNINGS_WATCHLIST:
-                continue
-            out.append({"symbol": sym, "date": e.get("date"), "timing": str(e.get("hour") or "").lower(),
-                        "eps_est": fnum(e.get("epsEstimate")), "rev_est": fnum(e.get("revenueEstimate")),
-                        "source": "finnhub"})
-        return out
-    if PRE_EARNINGS_WATCHLIST:            # yfinance: per ticker; timing from the report time vs real hours
-        cal, out = trading_calendar() or {}, []
-        for sym in PRE_EARNINGS_WATCHLIST:
-            try:
-                df = yf.Ticker(yf_symbol(sym)).get_earnings_dates(limit=8)
-            except Exception as e:
-                print(f"[pre-earnings] yfinance earnings dates for {sym} failed: {e!r}"); continue
-            for ts_, row in (df.iterrows() if df is not None else []):
-                t = ts_.to_pydatetime()
-                t = t.astimezone(ET) if t.tzinfo else t.replace(tzinfo=ET)
-                if not (start <= t.date() <= end):
-                    continue
-                hours = cal.get(t.date())
-                if not hours or t.time() == dtime(0, 0):
-                    timing = "unknown"
-                elif t.timestamp() < hours[0]:
-                    timing = "bmo"
-                elif t.timestamp() >= hours[1]:
-                    timing = "amc"
-                else:
-                    timing = "during market hours"
-                out.append({"symbol": sym, "date": t.date().isoformat(), "timing": timing,
-                            "eps_est": fnum(row.get("EPS Estimate")), "rev_est": None, "source": "yfinance"})
-        return out
-    return None
-
-def surprise_history(sym):
-    try:
-        if FINNHUB_KEY:
-            return [f"{r.get('period')}: EPS {r.get('actual')} vs est {r.get('estimate')} "
-                    f"(surprise {fnum(r.get('surprisePercent')) or 0:+.1f}%)" for r in _finnhub("stock/earnings", symbol=sym)[:4]]
-        out = []
-        for ts_, row in yf.Ticker(yf_symbol(sym)).get_earnings_dates(limit=12).iterrows():
-            act = fnum(row.get("Reported EPS"))
-            if act is not None:
-                out.append(f"{ts_.date()}: EPS {act} vs est {fnum(row.get('EPS Estimate'))} "
-                           f"(surprise {fnum(row.get('Surprise(%)')) or 0:+.1f}%)")
-        return out[:4]
-    except Exception as e:
-        return [f"(history unavailable: {e!r})"]
-
-def fetch_earnings():
-    """Once per weekday: reports for today + the next 2 trading days, each with its buy day
-    (AMC on D -> D; BMO on D -> previous trading day), from Alpaca's calendar."""
-    today = et_today()
-    if today.weekday() >= 5 or setting("earnings_fetched") == today.isoformat():
+def lt_weekly():
+    """Once a week (after Friday's close, or on the weekend if the bot was down): summary vs SPY."""
+    now = datetime.fromtimestamp(time.time(), ET)
+    if now.weekday() < 4 or (now.weekday() == 4 and now.time() < dtime(16, 10)):
         return
-    cal = trading_calendar()
-    if not cal:
-        return                            # can't time anything without Alpaca's calendar; retry next tick
-    days = sorted(d for d in cal if d >= today)[:3]
-    if not days:
+    iso = now.isocalendar()
+    wk = f"{iso[0]}-W{iso[1]:02d}"
+    if setting("lt_weekly") == wk:
         return
-    try:
-        rows = earnings_calendar(days[0], days[-1])
-    except Exception as e:
-        print(f"[pre-earnings] earnings calendar fetch failed, retrying next tick: {e!r}"); return
-    set_setting("earnings_fetched", today.isoformat())
-    if rows is None:
-        print("[pre-earnings] off: set FINNHUB_KEY (whole market) or PRE_EARNINGS_WATCHLIST (yfinance)")
-        return
-    counts = {}
-    for r in rows:
-        try:
-            rdate = date.fromisoformat(str(r["date"]))
-        except ValueError:
-            continue
-        buy_day = (rdate if rdate in cal else None) if r["timing"] == "amc" else \
-                  prev_trading_day(rdate) if r["timing"] == "bmo" else None
-        if r["timing"] not in ("amc", "bmo"):
-            status, reason = "skipped", f"report timing unknown ({r['timing'] or 'not given'})"
-        elif buy_day is None:
-            status, reason = "skipped", "no trading day found to buy before the report"
-        elif buy_day < today:
-            status, reason = "missed", "buy day already passed"
-        else:
-            status, reason = "pending", None
-        q("INSERT OR IGNORE INTO earnings VALUES (?,?,?,?,?,?,?,?,?,?)",
-          (r["symbol"], rdate.isoformat(), r["timing"], buy_day.isoformat() if buy_day else None,
-           r["eps_est"], r["rev_est"], r["source"], status, reason, today.isoformat()), commit=True)
-        counts[status] = counts.get(status, 0) + 1
-    print(f"[pre-earnings] calendar {days[0]}..{days[-1]}: {len(rows)} report(s) {counts}")
+    set_setting("lt_weekly", wk)
+    post(f"📊 **Weekly long-term portfolio summary** ({wk})\n" + portfolio_text())
 
-def pre_earnings_tick():
-    """Buy window = PRE_EARNINGS_MINUTES_BEFORE_CLOSE before today's real close (Alpaca calendar),
-    for PRE_EARNINGS_WINDOW_MIN. Missed window -> skip. Never outside regular hours, never queued."""
-    fetch_earnings()
-    today = et_today()
-    cal = trading_calendar()
-    if not cal or today not in cal:
+def lt_snapshot():
+    """Today's portfolio value and SPY -> lt_equity (refreshed every 15 min; the day's last one stays)."""
+    if setting("lt_start") is None:
         return
-    close_ts = cal[today][1]
-    buy_ts = close_ts - PRE_EARNINGS_MINUTES_BEFORE_CLOSE * 60
-    end_ts = min(buy_ts + PRE_EARNINGS_WINDOW_MIN * 60, close_ts - 60)
-    now = time.time()
-    if now < buy_ts:
+    day = et_today().isoformat()
+    r = q("SELECT ts FROM lt_equity WHERE day=?", (day,))
+    if r and time.time() - r[0][0] < 900:
         return
-    due = q("SELECT symbol, report_date, timing, eps_estimate, revenue_estimate FROM earnings "
-            "WHERE buy_day=? AND status='pending' ORDER BY COALESCE(revenue_estimate, 0) DESC", (today.isoformat(),))
-    if not due:
-        return
-    hhmm = lambda ts: datetime.fromtimestamp(ts, ET).strftime("%H:%M")
-    window = f"{hhmm(buy_ts)}–{hhmm(end_ts)} ET"
+    spy = price(BENCH)
+    if spy:
+        q("INSERT OR REPLACE INTO lt_equity VALUES (?,?,?,?)", (day, time.time(), sleeve()["value"], spy),
+          commit=True)
 
-    def mark(sym, rdate, status, reason):
-        q("UPDATE earnings SET status=?, reason=? WHERE symbol=? AND report_date=?",
-          (status, (reason or "")[:300], sym, rdate), commit=True)
-
-    if now > end_ts:
-        for sym, rdate, *_ in due:
-            mark(sym, rdate, "missed", f"missed the buy window {window}")
-        msg = (f"📅 Pre-earnings: missed today's buy window ({window}) — skipped {len(due)} candidate(s): "
-               + ", ".join(d[0] for d in due[:40]))
-        print(f"[pre-earnings] {msg}")
-        post(msg)
-        return
-    lines = [f"📅 **Pre-earnings check** — buy window {window}, {len(due)} candidate(s)"]
-    state, clock = trading_state(), market_clock(max_age=0)
-    if state != "on" or not is_open_now(clock):
-        why = (f"trading {state}" if state != "on"
-               else "market not open (Alpaca clock)" if clock else "Alpaca clock unreachable")
-        for sym, rdate, *_ in due:
-            mark(sym, rdate, "skipped", why)
-        lines.append(f"Skipped all: {why}")
-    else:
-        evaluate, rest = due[:PRE_EARNINGS_MAX_CANDIDATES], due[PRE_EARNINGS_MAX_CANDIDATES:]
-        for sym, rdate, *_ in rest:
-            mark(sym, rdate, "skipped", f"not in the top {PRE_EARNINGS_MAX_CANDIDATES} by revenue estimate")
-        for sym, rdate, timing, eps, rev in evaluate:
-            when = f"{date.fromisoformat(rdate):%a %b %d} {'before the open' if timing == 'bmo' else 'after the close'}"
-            label = f"**{sym}** (reports {when}, EPS est {eps if eps is not None else '?'})"
-            try:
-                if sum(s == "pre_earnings" for _, s in open_trade_rows()) >= MAX_PRE_EARNINGS_POSITIONS:
-                    why = f"max {MAX_PRE_EARNINGS_POSITIONS} pre-earnings positions reached"
-                    log_decision("pre_earnings", sym, "skipped", note=why)
-                    mark(sym, rdate, "skipped", why)
-                    lines.append(f"• {label} — skipped: {why}")
-                    continue
-                snap, px = account_snapshot(), latest_price(sym)
-                if not px:
-                    mark(sym, rdate, "skipped", "no price")
-                    lines.append(f"• {label} — skipped: no price")
-                    continue
-                hist = surprise_history(sym) or ["none available"]
-                ctx = (f"PRE-EARNINGS TRADE: you would buy now, ~{PRE_EARNINGS_MINUTES_BEFORE_CLOSE} min before "
-                       f"today's close, and hold through the report.\n"
-                       f"EARNINGS: {sym} reports {when}. Consensus EPS estimate: "
-                       f"{eps if eps is not None else 'unknown'}. Revenue estimate: "
-                       f"{f'${rev:,.0f}' if rev else 'unknown'}.\nRECENT EPS SURPRISES (newest first):\n"
-                       + "\n".join(f"  {h}" for h in hist) +
-                       "\nEarnings reactions are large in both directions: only buy with a real edge "
-                       "(e.g. a consistent beat history); max_hold_days is usually 1-3.")
-                dec = ask_trade("pre_earnings", sym, px, ctx, snap)
-                if dec["action"] != "buy":
-                    log_decision("pre_earnings", sym, "skipped", note="LLM: skip", dec=dec, px=px)
-                    mark(sym, rdate, "skipped", dec["reason"])
-                    lines.append(f"• {label} — skip: {dec['reason']}")
-                    continue
-                status, note = execute_decision(log_decision("pre_earnings", sym, "approved", dec=dec, px=px))
-                mark(sym, rdate, {"executed": "bought", "blocked": "blocked", "error": "error"}.get(status, "skipped"),
-                     note)
-                lines.append(f"• {label} — {'BUY, ' + note if status == 'executed' else status + ': ' + note}"
-                             f"\n  ↳ {dec['reason']}")
-            except Exception as e:
-                print(f"[pre-earnings] {sym}: error {e!r}")
-                mark(sym, rdate, "error", repr(e))
-                lines.append(f"• {label} — error: {e!r}"[:400])
-        if rest:
-            lines.append(f"Not evaluated (outside the top {PRE_EARNINGS_MAX_CANDIDATES} by revenue estimate): "
-                         + ", ".join(r[0] for r in rest[:40]) + (" …" if len(rest) > 40 else ""))
-    unknown = [r[0] for r in q("SELECT symbol FROM earnings WHERE fetched_day=? AND status='skipped' "
-                               "AND reason LIKE 'report timing unknown%'", (today.isoformat(),))]
-    if unknown:
-        lines.append(f"Skipped, report timing unknown: {', '.join(unknown[:40])}" + (" …" if len(unknown) > 40 else ""))
-    for ln in lines:
-        print(f"[pre-earnings] {ln}")
-    post(lines)
-
-def trading_tick():
+def lt_trading_tick():
     """Runs every TRADE_LOOP_SECONDS in a thread. Each step is isolated so one failure doesn't stop the rest."""
     clock = market_clock()
     if clock is None:
-        return                            # warning already logged: no trading without Alpaca's clock
-    def exits():
-        manage_exits(clock)               # decides itself: regular hours, or an allowed extended session
-    steps = [sync_trades, lambda: check_daily_loss(account_snapshot())]
+        return                            # warning already logged: no orders without Alpaca's clock
+    steps = [lt_mark_start, lt_sync]
     if is_open_now(clock):
-        steps.append(run_queued)
-    steps += [exits, pre_earnings_tick]
+        steps += [lt_sells, lt_buys]      # sells first: they free slots and cash
+    steps += [lt_snapshot, lt_weekly]
     for step in steps:
         try:
             step()
         except APIError as e:
-            print(f"[trade] Alpaca error in {getattr(step, '__name__', 'step')}: {e}")
+            print(f"[lt] Alpaca error in {step.__name__}: {e}")
         except Exception as e:
-            print(f"[trade] error in {getattr(step, '__name__', 'step')}: {e!r}")
+            print(f"[lt] error in {step.__name__}: {e!r}")
 
+# ---------------- reports ----------------
 def portfolio_text():
+    if not LT_TRADING_ENABLED:
+        return "The paper portfolio is off (LT_TRADING_ENABLED=false). Theses are still tracked — see /report."
     if alpaca is None:
         return "Alpaca isn't set up (ALPACA_KEY_ID / ALPACA_SECRET, `pip install alpaca-py`)."
-    snap = account_snapshot()
-    strat = {t: s + ("" if (ses or "regular") == "regular" else f" ({ses})") for t, s, ses in
-             q(f"SELECT ticker, strategy, session FROM trades WHERE status IN {OPEN_STATUSES}")}
-    lines = [f"{'sym':<7}{'qty':>6}{'entry':>9}{'now':>9}{'P&L $':>10}{'P&L%':>8}  strategy"]
-    for p in sorted(snap["positions"], key=lambda p: p["symbol"]):
-        lines.append(f"{p['symbol']:<7}{p['qty']:>6g}{p['entry']:>9.2f}{p['price']:>9.2f}{p['upl']:>+10.2f}"
-                     f"{p['uplpc']:>+7.2f}%  {strat.get(p['symbol'], 'not from bot')}")
+    sl = sleeve()
+    lines =[f"{'sym':<7}{'qty':>9}{'entry':>9}{'now':>9}{'P&L $':>9}{'P&L%':>8}{'days':>6}{'conv':>6}"]
+    for p in sorted(sl["positions"], key=lambda p: p["symbol"]):
+        rc = running_conviction(yf_symbol(p["symbol"]))
+        days = (time.time() - p["entry_ts"]) / 86400 if p["entry_ts"] else 0
+        lines.append(f"{p['symbol']:<7}{p['qty']:>9.4g}{p['entry']:>9.2f}{p['price']:>9.2f}{p['upl']:>+9.2f}"
+                     f"{p['pct']:>+7.1f}%{days:>6.0f}{(f'{rc:.2f}' if rc is not None else '-'):>6}")
     if len(lines) == 1:
         lines.append("(no open positions)")
-    foot = [f"Unrealized {sum(p['upl'] for p in snap['positions']):+,.2f} USD · cash ${snap['cash']:,.2f} · "
-            f"equity ${snap['equity']:,.2f} · today {snap['day_pl']:+,.2f} USD",
-            f"Trading: {trading_state()}"]
-    pending = q("SELECT ticker FROM trades WHERE status='pending'")
-    queued = q("SELECT ticker FROM decisions WHERE status='queued'")
+    pending = [r[1] for r in lt_open_rows() if r[2] == "pending"]
+    start = json.loads(setting("lt_start") or "null")
+    spy_now = price(BENCH)
+    foot = [f"Portfolio **${sl['value']:,.2f}** ({(sl['value'] / TOTAL_BUDGET_USD - 1) * 100:+.2f}% on "
+            f"${TOTAL_BUDGET_USD:,.0f}) · cash ${sl['cash']:,.2f} · realized {sl['realized']:+,.2f} USD"]
+    if start and spy_now:
+        bh = TOTAL_BUDGET_USD * spy_now / start["spy"]
+        foot.append(f"Buy & hold {BENCH} with ${TOTAL_BUDGET_USD:,.0f} since "
+                    f"{datetime.fromtimestamp(start['ts'], ET):%Y-%m-%d}: **${bh:,.2f}** "
+                    f"({(bh / TOTAL_BUDGET_USD - 1) * 100:+.2f}%)")
+    closed = q("SELECT pnl, pnl_pct, spy_entry, spy_exit FROM lt_trades WHERE status='closed' AND pnl IS NOT NULL")
+    if closed:
+        ex = [pc - (s1 / s0 - 1) * 100 for _, pc, s0, s1 in closed if s0 and s1]
+        foot.append(f"Closed trades: {len(closed)}, win {sum(p > 0 for p, *_ in closed) / len(closed) * 100:.0f}%, "
+                    f"avg {sum(pc for _, pc, *_ in closed) / len(closed):+.2f}%"
+                    + (f", avg vs {BENCH} {sum(ex) / len(ex):+.2f}%" if ex else ""))
     if pending:
-        foot.append("Buy orders not filled yet: " + ", ".join(r[0] for r in pending))
-    if queued:
-        foot.append("Queued for the next open: " + ", ".join(r[0] for r in queued))
+        foot.append("Buy orders not filled yet: " + ", ".join(pending))
+    foot.append(f"Paper trading: {lt_trading_state()} · max {LT_MAX_POSITIONS} positions, buy at conviction "
+                f">= {LT_BUY_CONV:g}, sell below running {LT_SELL_CONV:g} / horizon end / negative thesis")
     return "```\n" + "\n".join(lines) + "\n```\n" + "\n".join(foot)
 
-def pnl_text():
-    rows = q("SELECT strategy, COALESCE(session, 'regular'), pnl, pnl_pct, spy_entry, spy_exit FROM trades "
-             "WHERE status='closed' AND pnl IS NOT NULL")
-    open_n = q(f"SELECT COUNT(*) FROM trades WHERE status IN {OPEN_STATUSES}")[0][0]
+def _conv_bucket(c):
+    return "conv <0.5" if c < 0.5 else "conv 0.5-0.7" if c < 0.7 else "conv >=0.7"
+
+def _period(days):
+    """(since_epoch, label) for an optional number of days; None days = all time."""
+    if not days:
+        return 0.0, "all time"
+    since = time.time() - days * 86400
+    return since, f"last {days} day(s) (since {datetime.fromtimestamp(since, ET):%Y-%m-%d})"
+
+def portfolio_period_text(since, label):
+    """Paper-portfolio stats for trades in the period, and value vs buy & hold SPY over the period."""
+    if not LT_TRADING_ENABLED and not q("SELECT 1 FROM lt_trades LIMIT 1"):
+        return "**Paper portfolio:** off (LT_TRADING_ENABLED=false), no trades recorded."
+    buys = q("SELECT COUNT(*) FROM lt_trades WHERE submitted_ts >= ? AND status != 'cancelled'", (since,))[0][0]
+    closed = q("SELECT pnl, pnl_pct, spy_entry, spy_exit FROM lt_trades WHERE status='closed' AND pnl IS NOT NULL "
+               "AND exit_ts >= ?", (since,))
+    out = [f"**Paper portfolio ({label}):** {buys} buy(s), {len(closed)} closed trade(s)"]
+    if closed:
+        ex = [pc - (s1 / s0 - 1) * 100 for _, pc, s0, s1 in closed if s0 and s1]
+        out.append(f"Realized P&L {sum(p for p, *_ in closed):+,.2f} USD · win rate "
+                   f"{sum(p > 0 for p, *_ in closed) / len(closed) * 100:.0f}% · avg "
+                   f"{sum(pc for _, pc, *_ in closed) / len(closed):+.2f}% per trade"
+                   + (f" · avg vs {BENCH} {sum(ex) / len(ex):+.2f}%" if ex else ""))
+    start = json.loads(setting("lt_start") or "null")
+    spy_now = price(BENCH)
+    if not start or not spy_now:
+        return "\n".join(out)
+    if since <= start["ts"]:              # period covers the whole portfolio history
+        v0, spy0, d0 = TOTAL_BUDGET_USD, start["spy"], datetime.fromtimestamp(start["ts"], ET).date().isoformat()
+    else:                                 # value at the last snapshot before the period (else the first in it)
+        day = datetime.fromtimestamp(since, ET).date().isoformat()
+        snap = (q("SELECT day, value, spy FROM lt_equity WHERE day < ? ORDER BY day DESC LIMIT 1", (day,)) or
+                q("SELECT day, value, spy FROM lt_equity WHERE day >= ? ORDER BY day LIMIT 1", (day,)))
+        if not snap:
+            return "\n".join(out + ["(no daily value snapshot for that period yet)"])
+        d0, v0, spy0 = snap[0]
+    v1 = sleeve()["value"]
+    bh = v0 * spy_now / spy0
+    out.append(f"Value ${v0:,.2f} ({d0}) → **${v1:,.2f}** ({(v1 / v0 - 1) * 100:+.2f}%) · same money in "
+               f"{BENCH}: **${bh:,.2f}** ({(spy_now / spy0 - 1) * 100:+.2f}%) · difference {v1 - bh:+,.2f} USD")
+    return "\n".join(out)
+
+def report_text(days=None):
+    since, label = _period(days)
+    n_th, n_pos = q("SELECT COUNT(*), COALESCE(SUM(view='positive'), 0) FROM theses WHERE ts >= ?", (since,))[0]
+    rows = q("SELECT c.horizon, c.excess, t.view, t.conviction, t.durable FROM lt_checks c "
+             "JOIN theses t ON t.id = c.thesis_id WHERE c.excess IS NOT NULL AND t.ts >= ?", (since,))
+    head = f"**Long-term report — theses created {label}:** {n_th} theses, {n_pos} positive"
     if not rows:
-        return f"No closed paper trades yet ({open_n} open — see /portfolio)."
-    by_strat, by_session = {}, {}
-    for s, ses, pnl, pct, s0, s1 in rows:
-        r = (pnl, pct, (s1 / s0 - 1) * 100 if s0 and s1 else None)
-        for g in (s, "ALL"):
-            by_strat.setdefault(g, []).append(r)
-        by_session.setdefault(ses, []).append(r)
+        return (head + "\n\nNo horizon reached yet for these theses (the first +1w results come 7 days after a "
+                "thesis is tracked).\n\n" + portfolio_period_text(since, label))
+    blocks = [head]
+    for hz in LT_HORIZONS:
+        groups = {}
+        for h, ex, view, conv, durable in rows:
+            if h != hz:
+                continue
+            groups.setdefault(view, []).append(ex)
+            if view == "positive":
+                groups.setdefault("  " + _conv_bucket(conv or 0), []).append(ex)
+                groups.setdefault("  durable" if durable else "  one-off", []).append(ex)
+        if not groups:
+            continue
+        order = ["positive", "  conv >=0.7", "  conv 0.5-0.7", "  conv <0.5", "  durable", "  one-off",
+                 "neutral", "negative"]
+        lines = [f"+{hz:<15}{'n':>4}{'hit%':>7}{'median':>9}{'mean':>9}"]
+        for g in order:
+            v = groups.get(g)
+            if v:
+                lines.append(f"{g:<16}{len(v):>4}{sum(x > 0 for x in v) / len(v) * 100:>6.0f}%"
+                             f"{statistics.median(v):>+8.2f}%{sum(v) / len(v):>+8.2f}%")
+        blocks.append("```\n" + "\n".join(lines) + "\n```")
+    return ("\n\n".join(blocks) + f"\n\nReturn vs {BENCH} (excess) from the thesis price (or 15 min after the next "
+            "open for off-hours theses) to the first daily close on/after +N days; hit% = beat SPY. "
+            "Conviction/durable rows = positive theses only.\n\n" + portfolio_period_text(since, label))
 
-    def table(title, groups, order):
-        out = [f"{title:<14}{'n':>4}{'win%':>7}{'avg%':>8}{'total $':>11}{'vs SPY':>8}"]
-        for g in sorted(groups, key=order):
-            v = groups[g]
-            n = len(v)
-            ex = [pc - sp for _, pc, sp in v if sp is not None]
-            out.append(f"{g:<14}{n:>4}{sum(p > 0 for p, _, _ in v) / n * 100:>6.0f}%"
-                       f"{sum(pc for _, pc, _ in v) / n:>+7.2f}%{sum(p for p, _, _ in v):>+11,.2f}"
-                       f"{(f'{sum(ex) / len(ex):+.2f}%' if ex else '-'):>8}")
-        return out
+def recent_text(days=30, only_posted=True, limit=25):
+    since = time.time() - days * 86400
+    cond = "ts >= ?" + (" AND view='positive' AND conviction >= ?" if only_posted else "")
+    args = (since, LT_POST_CONV) if only_posted else (since,)
+    total = q(f"SELECT COUNT(*) FROM theses WHERE {cond}", args)[0][0]
+    rows = q(f"SELECT id, ts, ticker, view, conviction, durable, horizon_months FROM theses WHERE {cond} "
+             f"ORDER BY ts DESC LIMIT ?", args + (limit,))
+    which = f"positive, conviction >= {LT_POST_CONV:g}" if only_posted else "all views"
+    if not rows:
+        return f"No theses in the last {days} day(s) ({which})."
+    hz = list(LT_HORIZONS)
+    lines = [f"{'date':<11}{'ticker':<7}{'view':<5}{'conv':>5}{'dur':>4}{'hz':>4}" + "".join(f"{h:>7}" for h in hz)]
+    for tid, ts, tic, view, conv, dur, h in rows:
+        chk = dict(q("SELECT horizon, excess FROM lt_checks WHERE thesis_id=? AND excess IS NOT NULL", (tid,)))
+        lines.append(f"{datetime.fromtimestamp(ts, ET):%Y-%m-%d} {tic:<7}{view[:3]:<5}{conv:>5.2f}"
+                     f"{'yes' if dur else 'no':>4}{f'{h}m':>4}"
+                     + "".join(f"{(f'{chk[x]:+.1f}%' if x in chk else '-'):>7}" for x in hz))
+    return (f"**Theses, last {days} day(s)** ({which}) — newest first, {len(rows)} of {total}\n"
+            "```\n" + "\n".join(lines) + "\n```\n"
+            f"Columns 1w..12m = return vs {BENCH} at that horizon (\"-\" = not reached yet). dur = durable.")
 
-    lines = (table("strategy", by_strat, lambda x: (x == "ALL", x)) + [""] +
-             table("entry session", by_session,
-                   lambda x: ["pre", "regular", "after", "overnight"].index(x) if x in EXT_ALL_SESSIONS + ("regular",) else 9))
-    return ("```\n" + "\n".join(lines) + "\n```\n"
-            "Closed paper trades. avg% = average return per trade; vs SPY = average return minus SPY's move "
-            "over the same holding period. entry session = when the buy was placed (are extended-hours entries "
-            f"worth it?). {open_n} trade(s) still open — see /portfolio.")
+def watchlist_text(n=15):
+    tics = [r[0] for r in q("SELECT DISTINCT ticker FROM theses WHERE ts > ?", (time.time() - 365 * 86400,))]
+    if not tics:
+        return "No theses yet."
+    held = {yf_symbol(r[1]) for r in lt_open_rows()}
+    data = []
+    for tic in tics:
+        rc = running_conviction(tic)
+        last = q("SELECT ts, view, conviction, horizon_months, thesis FROM theses WHERE ticker=? "
+                 "ORDER BY ts DESC LIMIT 1", (tic,))[0]
+        cnt = q("SELECT COUNT(*) FROM theses WHERE ticker=?", (tic,))[0][0]
+        data.append((rc or 0, tic, last, cnt))
+    data.sort(key=lambda x: -x[0])
+    out = [f"**Watchlist** — top {min(n, len(data))} of {len(data)} tickers by running conviction"]
+    for rc, tic, (ts, view, conv, h, th), cnt in data[:n]:
+        out.append(f"**{tic}** {rc:.2f}{' 📦' if tic in held else ''} · {cnt} thesis(es) · latest "
+                   f"{datetime.fromtimestamp(ts, ET):%Y-%m-%d} {view} {conv:.2f}, {h}m: {th[:170]}")
+    return "\n\n".join(out)
+
+def thesis_text(ticker):
+    tic = ticker.strip().upper().replace(".", "-")
+    rows = q("SELECT id, ts, view, conviction, horizon_months, durable, thesis, priced_in, link, trade_status "
+             "FROM theses WHERE ticker=? ORDER BY ts DESC LIMIT 8", (tic,))
+    if not rows:
+        return f"No theses for {tic} yet."
+    rc = running_conviction(tic)
+    total = q("SELECT COUNT(*) FROM theses WHERE ticker=?", (tic,))[0][0]
+    out = [f"**{tic}** — running conviction **{rc:.2f}** ({total} thesis(es), newest first)"]
+    for tid, ts, view, conv, h, dur, th, pin, link, tst in rows:
+        chk = q("SELECT horizon, excess FROM lt_checks WHERE thesis_id=? AND excess IS NOT NULL", (tid,))
+        perf = ", ".join(f"+{hz} {ex:+.1f}%" for hz, ex in sorted(chk, key=lambda r: LT_HORIZONS[r[0]]))
+        out.append(f"**{datetime.fromtimestamp(ts, ET):%Y-%m-%d}** {view} · conviction {conv:.2f} · {h}m · "
+                   f"{'durable' if dur else 'one-off'}{f' · portfolio: {tst}' if tst else ''}\n{th[:400]}\n"
+                   f"*Priced in:* {pin[:200]}" + (f"\n*vs {BENCH}:* {perf}" if perf else "") +
+                   (f"\n<{link}>" if link else ""))
+    return "\n\n".join(out)
 
 # ---------------- follow-up questions ----------------
 def answer_question(item_id, question, user):
@@ -1650,13 +1526,19 @@ def answer_question(item_id, question, user):
     seen_at = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     ctx = (f"NEWS ITEM (seen by the bot at {seen_at}, now {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC)\n"
            f"{text}\nLINK: {link}\nBOT'S INITIAL ANALYSIS: {analysis}")
+    th = q("SELECT view, conviction, horizon_months, durable, thesis, priced_in, risks, watch_for, p0 FROM theses "
+           "WHERE item_id=? ORDER BY ts DESC LIMIT 1", (item_id,))
+    if th:
+        v, cv, h, d, txt, pin, risks, watch, p0 = th[0]
+        ctx += (f"\nBOT'S LONG-TERM THESIS: {v}, conviction {cv:.2f}, {h} months, "
+                f"{'durable' if d else 'one-off'}. {txt} Priced in: {pin} Risks: {risks} Watch for: {watch}")
     if tic:
         p = price(tic)
-        a = q("SELECT p0 FROM alerts WHERE item_id=? AND p0 IS NOT NULL", (item_id,))
+        p0 = th[0][8] if th else None
         if p:
             ctx += f"\nCURRENT PRICE {tic}: {p:.2f}"
-            if a and a[0][0]:
-                ctx += f" ({(p / a[0][0] - 1) * 100:+.2f}% since tracking started at {a[0][0]:.2f})"
+            if p0:
+                ctx += f" ({(p / p0 - 1) * 100:+.2f}% since tracking started at {p0:.2f})"
     msgs = [{"role": "system", "content": ANSWER_PROMPT + "\n\n" + ctx}]
     for qq, aa in reversed(q("SELECT question, answer FROM qa WHERE item_id=? ORDER BY ts DESC LIMIT 4",
                              (item_id,))):
@@ -1703,49 +1585,6 @@ class AskView(discord.ui.View):
                                                     ephemeral=True)
             return
         await interaction.response.send_modal(AskModal(row[0][0]))
-
-# ---------------- reports ----------------
-def _stat_line(label, group, rows):
-    n = len(rows)
-    hit = sum(r[0] > 0 for r in rows) / n * 100
-    avg = sum(r[0] for r in rows) / n
-    ex = f"{sum(r[1] for r in rows) / n:>+8.2f}%" if rows[0][1] is not None else f"{'-':>9}"
-    return f"{label:<5}{group:<10}{n:>4}{hit:>7.1f}%{avg:>+8.2f}%{ex}"
-
-def report_text():
-    who_groups = (("notif", "a.notified=1"), ("all", "1=1"))
-    sess_groups = (("in", "COALESCE(a.session,'regular')='regular'"),
-                   ("off", "COALESCE(a.session,'regular')!='regular'"))
-    lines = [f"{'chk':<5}{'group':<10}{'n':>4}{'hit%':>8}{'avg%':>9}{'vs' + BENCH:>9}"]
-    for mins, label in CHECKPOINTS.items():
-        for who, wcond in who_groups:
-            for sess, scond in sess_groups:
-                rows = q(f"SELECT c.pct, c.excess FROM checks c JOIN alerts a ON a.id=c.alert_id "
-                         f"WHERE c.minutes=? AND {wcond} AND {scond}", (mins,))
-                if rows:
-                    lines.append(_stat_line(label, f"{who}-{sess}", rows))
-    for who, wcond in who_groups:
-        rows = q(f"SELECT (a.p0/a.p_prev-1)*100, NULL FROM alerts a WHERE a.session!='regular' "
-                 f"AND a.p0 IS NOT NULL AND a.p_prev>0 AND {wcond}")
-        if rows:
-            lines.append(_stat_line("gap", f"{who}-off", rows))
-    if len(lines) == 1:
-        return "No checkpoints yet — wait at least 15 minutes after the first alert."
-    return ("```\n" + "\n".join(lines) + "\n```\n"
-            "in =alert during market hours, % from alert price · "
-            "off = pre/after-hours/weekend alert, % from next open · "
-            "gap = next open vs last price at alert")
-
-def recent_text(n=10):
-    rows = q("SELECT datetime(ts,'unixepoch'), ticker, confidence, event, "
-             "(SELECT printf('%+.2f%%',pct) FROM checks WHERE alert_id=alerts.id AND minutes=60), "
-             "(SELECT printf('%+.2f%%',pct) FROM checks WHERE alert_id=alerts.id AND minutes=1440) "
-             "FROM alerts WHERE notified=1 ORDER BY ts DESC LIMIT ?", (n,))
-    if not rows:
-        return "No alerts yet."
-    body = "\n".join(f"{r[0][5:16]} {r[1]:<6} {r[2]:.2f}  1h {r[4] or '-':>7}  1d {r[5] or '-':>7}  {(r[3] or '')[:28]}"
-                     for r in rows)
-    return "```\n(UTC time)  ticker conf\n" + body + "\n```"
 
 def latency_text(days=7):
     since = time.time() - days * 86400
@@ -1801,50 +1640,73 @@ intents = discord.Intents.default()
 client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = app_commands.CommandTree(client)
 
-@tree.command(name="report", description="Hit-rate and average % move after alerts")
-async def report_cmd(interaction: discord.Interaction):
-    await interaction.response.send_message(await asyncio.to_thread(report_text))
+async def _slow_reply(interaction, fn, *args):
+    """Defer (yfinance/Alpaca calls can take > 3 s), run fn in a thread, reply with its text split into
+    Discord-sized messages, or with the error."""
+    await interaction.response.defer(thinking=True)
+    try:
+        text = await asyncio.to_thread(fn, *args)
+    except Exception as e:
+        print(f"/{interaction.command.name if interaction.command else '?'} error: {e!r}")
+        text = f"Couldn't get that right now: {e}"
+    msgs = split_msg(text)
+    if len(msgs) <= 4:                    # up to 4 messages; longer replies come as a .txt attachment
+        for m in msgs:
+            await interaction.followup.send(m)
+    else:
+        name = interaction.command.name if interaction.command else "reply"
+        await interaction.followup.send(
+            f"{msgs[0][:1500]}\n\n… full reply ({len(text):,} characters) attached.",
+            file=discord.File(io.BytesIO(text.encode("utf-8")), filename=f"{name}_{et_today()}.txt"))
 
-@tree.command(name="recent", description="Last 10 alerts with their 1h / 1d % move")
-async def recent_cmd(interaction: discord.Interaction):
-    await interaction.response.send_message(await asyncio.to_thread(recent_text))
+@tree.command(name="watchlist", description="Tickers by running long-term conviction, with their latest thesis")
+async def watchlist_cmd(interaction: discord.Interaction):
+    await _slow_reply(interaction, watchlist_text)
+
+@tree.command(name="thesis", description="History of the bot's long-term theses for one ticker")
+@app_commands.describe(ticker="e.g. AAPL")
+async def thesis_cmd(interaction: discord.Interaction, ticker: str):
+    await _slow_reply(interaction, thesis_text, ticker)
+
+@tree.command(name="report", description="Theses vs SPY at +1w..+12m by conviction/durable, plus paper portfolio stats")
+@app_commands.describe(days="Only theses (and trades) from the last N days; leave empty for all time")
+async def report_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 3650] = None):
+    await _slow_reply(interaction, report_text, days)
+
+@tree.command(name="ltreport", description="Same as /report")
+@app_commands.describe(days="Only theses (and trades) from the last N days; leave empty for all time")
+async def ltreport_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 3650] = None):
+    await _slow_reply(interaction, report_text, days)
+
+@tree.command(name="recent", description="Recent theses (newest first) with their return vs SPY at each horizon")
+@app_commands.describe(days="Look back N days (default 30, max 365)",
+                       only_posted="Only theses that were posted (positive, conviction >= LT_POST_CONV); default true")
+async def recent_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30,
+                     only_posted: bool = True):
+    await _slow_reply(interaction, recent_text, days, only_posted)
+
+@tree.command(name="portfolio", description="Long-term paper portfolio vs buy & hold SPY")
+async def portfolio_cmd(interaction: discord.Interaction):
+    await _slow_reply(interaction, portfolio_text)
 
 @tree.command(name="latency", description="Per-source delay (publish -> arrival / post) and who's first (7 days)")
 async def latency_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(await asyncio.to_thread(latency_text))
 
-async def _slow_reply(interaction, fn):
-    """Defer (Alpaca calls can take > 3 s), run fn in a thread, reply with its text or the error."""
-    await interaction.response.defer(thinking=True)
-    try:
-        text = await asyncio.to_thread(fn)
-    except Exception as e:
-        print(f"[trade] /{interaction.command.name if interaction.command else '?'} error: {e!r}")
-        text = f"Couldn't get that right now: {e}"
-    await interaction.followup.send(text[:2000])
-
-@tree.command(name="portfolio", description="Open paper-trading positions with unrealized P&L")
-async def portfolio_cmd(interaction: discord.Interaction):
-    await _slow_reply(interaction, portfolio_text)
-
-@tree.command(name="pnl", description="Realized paper-trading P&L, win rate and avg return per strategy, vs SPY")
-async def pnl_cmd(interaction: discord.Interaction):
-    await _slow_reply(interaction, pnl_text)
-
-@tree.command(name="pause", description="Stop the bot from opening new paper trades (exits keep running)")
+@tree.command(name="pause", description="Stop the bot from opening new paper positions (sells keep running)")
 @app_commands.default_permissions(manage_guild=True)
 async def pause_cmd(interaction: discord.Interaction):
     await asyncio.to_thread(set_setting, "paused", "1")
-    print(f"[trade] paused by {interaction.user}")
-    await interaction.response.send_message("⏸️ Paused: no new trades. Open positions keep their "
-                                            "take-profit / stop-loss / max-hold exits. Use /resume to continue.")
+    print(f"[lt] paused by {interaction.user}")
+    await interaction.response.send_message("⏸️ Paused: no new paper buys. Open positions are still sold on a "
+                                            "negative thesis / low conviction / horizon end. Use /resume to continue.")
 
-@tree.command(name="resume", description="Allow the bot to open new paper trades again")
+@tree.command(name="resume", description="Allow the bot to open new paper positions again")
 @app_commands.default_permissions(manage_guild=True)
 async def resume_cmd(interaction: discord.Interaction):
     await asyncio.to_thread(set_setting, "paused", "0")
-    print(f"[trade] resumed by {interaction.user}")
-    await interaction.response.send_message(f"▶️ Resumed. Trading: {await asyncio.to_thread(trading_state)}")
+    print(f"[lt] resumed by {interaction.user}")
+    await interaction.response.send_message(f"▶️ Resumed. Paper trading: {await asyncio.to_thread(lt_trading_state)}")
 
 async def send_posts(posts):
     """Send (channel_id, embed_or_text, item_id) posts. Returns [(item_id, posted_ts)] for news items."""
@@ -1858,6 +1720,9 @@ async def send_posts(posts):
                 msg = await channel.send(p)
             if item_id:
                 q("INSERT OR REPLACE INTO msgmap VALUES (?,?)", (msg.id, item_id), commit=True)
+                if ch_id == LT_CHANNEL_ID:            # link trade messages to the posted thesis
+                    q("UPDATE theses SET msg_url=? WHERE item_id=? AND posted=1", (msg.jump_url, item_id),
+                      commit=True)
                 sent.append((item_id, time.time()))
         except Exception as e:
             print(f"discord send error (channel {ch_id}): {e}")
@@ -1882,15 +1747,15 @@ async def tracker():
     try:
         posts = await asyncio.to_thread(track)
     except Exception as e:
-        print("checks error:", e); return
-    await send_posts(posts)               # % follow-ups (news items are posted by the workers)
+        print("tracking error:", e); return
+    await send_posts(posts)               # horizon follow-ups for posted theses
 
 @tasks.loop(seconds=TRADE_LOOP_SEC)
 async def trader():
     try:
-        await asyncio.to_thread(trading_tick)
+        await asyncio.to_thread(lt_trading_tick)
     except Exception as e:
-        print(f"[trade] loop error: {e!r}")
+        print(f"[lt] loop error: {e!r}")
 
 alpaca_task = None
 
@@ -1902,24 +1767,24 @@ async def on_ready():
         client.add_view(AskView())        # re-attach "Ask AI" buttons on old messages
         if alpaca is None:
             print("Market hours: Alpaca not configured" + ("" if HAVE_ALPACA_PY else " (pip install alpaca-py)")
-                  + " — using the 9:30-16:00 ET fallback for % tracking; paper trading unavailable")
-        if TRADING_ENABLED and alpaca is not None:
+                  + " — using the 9:30-16:00 ET fallback for tracking; paper portfolio unavailable")
+        print(f"[lt] long-term analysis for 'up' items with confidence >= {LT_MIN_CONF:g}, market cap >= "
+              f"{usd_short(MIN_MARKET_CAP_USD)}, price >= ${MIN_PRICE:g}; posting positive theses with conviction "
+              f">= {LT_POST_CONV:g} to channel {LT_CHANNEL_ID}")
+        if LT_TRADING_ENABLED and alpaca is not None:
             trader.start()
-            print(f"[trade] PAPER trading on: max ${MAX_USD_PER_TRADE:,.0f}/trade, {MAX_OPEN_POSITIONS} positions, "
-                  f"daily loss limit ${MAX_DAILY_LOSS_USD:,.0f}; state: {trading_state()}")
-        if TRADING_ENABLED and alpaca is not None:
-            unknown = EXT_SESSIONS - set(EXT_ALL_SESSIONS)
-            if unknown:
-                print(f"EXTENDED_SESSIONS: unknown session(s) ignored: {sorted(unknown)} "
-                      f"(valid: {', '.join(EXT_ALL_SESSIONS)})")
-            print(f"[trade] extended-hours trading: " + (
-                f"ON for {sorted(EXT_SESSIONS & set(EXT_ALL_SESSIONS))} (limit ±{EXT_LIMIT_BUFFER_PCT:g}%, "
-                f"cancel after {EXT_FILL_TIMEOUT_MIN:g} min, max spread {EXT_MAX_SPREAD_PCT:g}%)"
-                if EXTENDED_HOURS_TRADING else "off (EXTENDED_HOURS_TRADING=false)"))
-        elif TRADING_ENABLED:
-            print("[trade] TRADING_ENABLED=true but Alpaca isn't configured — trading is off")
+            print(f"[lt] PAPER portfolio on: ${TOTAL_BUDGET_USD:,.0f}, max {LT_MAX_POSITIONS} positions, buy at "
+                  f"conviction >= {LT_BUY_CONV:g} (regular hours only); messages to channel {TRADES_CHANNEL_ID}; "
+                  f"state: {lt_trading_state()}")
+        elif LT_TRADING_ENABLED:
+            print("[lt] LT_TRADING_ENABLED=true but Alpaca isn't configured — paper portfolio is off")
         else:
-            print("[trade] paper trading off (TRADING_ENABLED=false)")
+            print("[lt] paper portfolio off (LT_TRADING_ENABLED=false)")
+        old = q("SELECT COUNT(*) FROM trades WHERE status IN ('pending','open','closing')")[0][0]
+        if old:
+            print(f"NOTE: {old} day-trading position(s) from the old mode are still open in the DB. Their Alpaca "
+                  "bracket legs (take-profit / stop-loss) keep working, but max-hold exits are no longer managed "
+                  "— close them in the Alpaca dashboard if needed.")
         tracker.start()                   # start polling even if command sync fails
         if RSS_SOURCES:
             rss_poller.start()
