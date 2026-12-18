@@ -12,16 +12,13 @@ Discord stock-news alert bot with % tracking.
 - Market hours, holidays and early closes come from Alpaca's market clock/calendar
 - Optional AI paper trading on Alpaca (TRADING_ENABLED=true): strategies "news", "post_earnings",
   "pre_earnings"; bracket orders with hard limits in code; every decision and trade stored in SQLite
-- Trade decisions get extras from vendor/day_trader (MIT, day-trader-skill): SEC quarterly numbers for
-  earnings trades (facts.py), a structure-based ATR stop/target suggestion (exit.py), and Time Machine odds
-  (timemachine.py) for the proposed TP/SL/max-hold — shadow mode unless TM_GATE=true
 - Slash commands: /report (hit-rate and avg %), /recent (last alerts), /latency (publish -> post lag),
-  /portfolio, /pnl, /decisions, /pause, /resume
+  /portfolio, /pnl, /pause, /resume
 
 Run:  python bot.py
 """
-import os, re, json, time, sqlite3, html, asyncio, threading, calendar, math, statistics, random
-from concurrent.futures import ThreadPoolExecutor, wait, TimeoutError as FutureTimeout
+import os, re, json, time, sqlite3, html, asyncio, threading, calendar, math, statistics
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone, time as dtime
 from zoneinfo import ZoneInfo
 
@@ -32,10 +29,8 @@ from discord import app_commands
 from discord.ext import tasks
 from openai import OpenAI
 from dotenv import load_dotenv
-# MIT-licensed helpers vendored from github.com/Jakeschincariol/day-trader-skill (see vendor/day_trader/README.md)
-from vendor.day_trader import timemachine as dt_tm, facts as dt_facts, exit as dt_exit
 
-try:                                             # pip install alpaca-py  (market clock + paper trading)
+try:                                              # pip install alpaca-py  (market clock + paper trading)
     from alpaca.trading.client import TradingClient
     from alpaca.trading.requests import (MarketOrderRequest, LimitOrderRequest, TakeProfitRequest, StopLossRequest,
                                          GetCalendarRequest, GetOrdersRequest, GetOrderByIdRequest)
@@ -118,13 +113,6 @@ EXT_SESSIONS = {s.strip().lower() for s in os.getenv("EXTENDED_SESSIONS", "pre,a
 EXT_LIMIT_BUFFER_PCT = float(os.getenv("EXT_LIMIT_BUFFER_PCT", "0.5"))   # buy: ask + x%, sell: bid - x%
 EXT_FILL_TIMEOUT_MIN = float(os.getenv("EXT_FILL_TIMEOUT_MIN", "10"))     # unfilled limit -> cancel
 EXT_MAX_SPREAD_PCT = float(os.getenv("EXT_MAX_SPREAD_PCT", "2"))          # wider spread -> no buy
-# ---- day-trader-skill extras: Time Machine odds (shadow by default), structure-based exits, SEC facts ----
-TM_GATE = _env_bool("TM_GATE")                                # false = shadow: record + show, never block
-TM_MIN_EDGE = float(os.getenv("TM_MIN_EDGE", "0.05"))         # gate: skip if p_target_first - p_stop_first < this
-TM_MAX_SECONDS = float(os.getenv("TM_MAX_SECONDS", "20"))     # runtime cap incl. the data fetch (fewer replays)
-TM_REPLAYS, TM_MIN_REPLAYS, TM_SEED, TM_WINDOW = 10000, 200, 19, 2   # timemachine.py defaults
-EXIT_ATR_MULT = float(os.getenv("EXIT_ATR_MULT", "2"))        # structure stop: K x daily ATR(14) below entry
-EXIT_TARGET_R = float(os.getenv("EXIT_TARGET_R", "2"))        # structure target: entry + R x that risk
 
 # paper=True is hard-coded: this bot never talks to a live trading account
 alpaca = data_client = None
@@ -170,10 +158,7 @@ Keep answers under 180 words, plain text. Don't tell people to buy or sell."""
 TRADE_PROMPT = f"""You manage a small PAPER stock-trading account (long only, no margin, no options) and decide
 whether to open a position right now. Answer ONLY with JSON:
 {{"action": "buy" | "skip", "usd": <dollars to invest>, "take_profit_pct": <% above entry>,
- "stop_loss_pct": <% below entry>, "max_hold_days": <whole days>, "exit_source": "own" | "structure",
- "reason": "<1-2 sentences>"}}
-A STRUCTURE-BASED EXIT SUGGESTION (stop/target from the stock's daily ATR) may be given. Compare it with your own
-levels: "exit_source": "structure" uses its percentages exactly, "own" uses your take_profit_pct/stop_loss_pct.
+ "stop_loss_pct": <% below entry>, "max_hold_days": <whole days>, "reason": "<1-2 sentences>"}}
 Hard limits are enforced in code and you cannot exceed them: max ${MAX_USD_PER_TRADE:.0f} per trade,
 max {MAX_OPEN_POSITIONS} open positions, one position per ticker, max {MAX_PRE_EARNINGS_POSITIONS} pre-earnings positions,
 no new trades after a ${MAX_DAILY_LOSS_USD:.0f} daily loss. take_profit_pct {TP_RANGE[0]:g}-{TP_RANGE[1]:g},
@@ -236,14 +221,7 @@ with lock:
                        ("trades", "session TEXT"), ("trades", "exit_session TEXT"), ("trades", "entry_type TEXT"),
                        ("trades", "managed INTEGER DEFAULT 0"), ("trades", "exit_intent TEXT"),
                        ("trades", "exit_submitted_ts REAL"), ("trades", "orig_qty REAL"),
-                       ("trades", "partial_pnl REAL DEFAULT 0"),
-                       # decisions: which exits were used (own | structure) + the structure suggestion, and the
-                       # Time Machine odds for the proposed TP/SL/max-hold (edge = p_target_first - p_stop_first)
-                       ("decisions", "exit_source TEXT"), ("decisions", "struct_tp_pct REAL"),
-                       ("decisions", "struct_sl_pct REAL"), ("decisions", "p_target_first REAL"),
-                       ("decisions", "p_stop_first REAL"), ("decisions", "p_neither REAL"),
-                       ("decisions", "tm_edge REAL"), ("decisions", "tm_replays INTEGER"),
-                       ("decisions", "tm_note TEXT")):
+                       ("trades", "partial_pnl REAL DEFAULT 0")):
         try:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -1015,276 +993,28 @@ def normalize_decision(d):
             "tp": clamp(to_float(d.get("take_profit_pct")) or 5.0, *TP_RANGE),
             "sl": clamp(to_float(d.get("stop_loss_pct")) or 3.0, *SL_RANGE),
             "days": int(clamp(round(to_float(d.get("max_hold_days")) or 3), *HOLD_RANGE)),
-            "exit_source": "structure" if str(d.get("exit_source", "")).strip().lower() == "structure" else "own",
             "reason": str(d.get("reason") or "").strip()[:500] or "(no reason given)"}
 
-def ask_trade(strategy, sym, px, context, snap, extra=""):
+def ask_trade(strategy, sym, px, context, snap):
     pos = "\n".join(f"  {p['symbol']}: {p['qty']:g} sh, entry {p['entry']:.2f}, now {p['price']:.2f} "
                     f"({p['uplpc']:+.1f}%)" for p in snap["positions"]) or "  none"
-    user = (f"STRATEGY: {strategy}\nTICKER: {sym}\nCURRENT PRICE: {px:.2f}\n\n{context[:7000]}\n\n"
-            + (f"{extra[:5000]}\n\n" if extra else "") +
+    user = (f"STRATEGY: {strategy}\nTICKER: {sym}\nCURRENT PRICE: {px:.2f}\n\n{context}\n\n"
             f"ACCOUNT: ${snap['available']:,.2f} cash available (no margin), equity ${snap['equity']:,.2f}, "
             f"today's P&L {snap['day_pl']:+,.2f} USD\nOPEN POSITIONS:\n{pos}")
-    out = chat([{"role": "system", "content": TRADE_PROMPT}, {"role": "user", "content": user[:14000]}], 4096)
+    out = chat([{"role": "system", "content": TRADE_PROMPT}, {"role": "user", "content": user[:9000]}], 4096)
     d = extract_json(out, keys=("action",))
     if not d:
         raise ValueError("LLM returned no usable trade JSON")
     return normalize_decision(d)
 
-# ---- day-trader-skill helpers (vendor/day_trader, MIT) ----
-_dt_lock = threading.Lock()
-_chart_cache, _facts_cache = {}, {}
-tm_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="timemachine")   # CPU-heavy: at most 2 at once
-
-def dt_sessions(sym):
-    """Full regular sessions (78 five-minute bars each) before today, oldest first, from Yahoo's 60-day
-    5-min chart (timemachine.py fetch + parse). Cached 10 min per ticker; shared by the structure exits and
-    the Time Machine. Analysis only — never used for order prices."""
-    with _dt_lock:
-        hit = _chart_cache.get(sym)
-        if hit and time.time() - hit[0] < 600:
-            return hit[1]
-    now_utc = datetime.fromtimestamp(time.time(), timezone.utc).replace(tzinfo=None)
-    _, bars, _ = dt_tm.parse_bars(dt_tm.chart_result(dt_tm.fetch_chart(sym), sym), now_utc)
-    sessions, _ = dt_tm.full_sessions(dt_tm.split_sessions(bars), et_today().isoformat())
-    with _dt_lock:
-        for k in [k for k, v in _chart_cache.items() if time.time() - v[0] >= 600]:
-            del _chart_cache[k]
-        _chart_cache[sym] = (time.time(), sessions)
-    return sessions
-
-def structure_exit(sym, px):
-    """exit.py's ATR stop + R-multiple target on DAILY bars (multi-day holds): stop = px - EXIT_ATR_MULT x
-    ATR(14), target = px + EXIT_TARGET_R x risk. Raises if there's too little data."""
-    daily = [{"h": max(b["h"] for b in D), "l": min(b["l"] for b in D), "c": D[-1]["c"]} for _, D in dt_sessions(sym)]
-    if len(daily) < dt_exit.ATR_BARS + 1:
-        raise ValueError(f"only {len(daily)} full sessions, need {dt_exit.ATR_BARS + 1} for a daily ATR")
-    atr, n = dt_exit.atr_of(daily)
-    c = dt_exit.compute(px, "atr", dt_exit.D(EXIT_ATR_MULT), "r", dt_exit.D(EXIT_TARGET_R), atr=atr, atr_bars=n)
-    stop, target = float(c["stop"]), float(c["target"])
-    return {"stop": stop, "target": target, "atr": atr, "sl_pct": (px - stop) / px * 100,
-            "tp_pct": (target - px) / px * 100,
-            "label": f"{EXIT_ATR_MULT:g} x daily ATR({n}) stop, {EXIT_TARGET_R:g}R target"}
-
-def _session_hours(d, cal):
-    """(open_ts, close_ts) for day d: Alpaca's calendar when it covers d, otherwise weekdays 9:30-16:00
-    (only to lay out simulated bars beyond the calendar's range — never for orders)."""
-    if cal and min(cal) <= d <= max(cal):
-        return cal.get(d)
-    if d.weekday() >= 5:
-        return None
-    return (datetime.combine(d, _FALLBACK_OPEN, ET).timestamp(), datetime.combine(d, _FALLBACK_CLOSE, ET).timestamp())
-
-def tm_schedule(start_ts, days):
-    """The 5-min bar slots a hold covers, per session: [(first_slot, last_slot, gap)]. gap = the session opens
-    after the entry, so its first bar comes from the overnight-gap pool. Ends where manage_exits() sells:
-    entry + days x 24h, or the next open if that falls while the market is closed."""
-    cal = trading_calendar() or {}
-    end_ts = start_ts + days * 86400
-    d = datetime.fromtimestamp(start_ts, ET).date()
-    segs = []
-    for _ in range(days + 21):
-        hours = _session_hours(d, cal)
-        d += timedelta(days=1)
-        if not hours or hours[1] <= start_ts:
-            continue
-        o, c = hours
-        nbars = max(1, min(dt_tm.SESSION_BARS, round((c - o) / 300)))
-        gap = start_ts <= o
-        if end_ts <= o:                               # max hold ends while closed: out at this open
-            segs.append((0, 0, True))
-            break
-        first = 0 if gap else int((start_ts - o) // 300)
-        last = nbars - 1 if end_ts >= c else int((end_ts - o) // 300)
-        segs.append((first, min(last, nbars - 1), gap))
-        if end_ts < c:
-            break
-    return segs
-
-def tm_simulate(pool, gaps, segs, entry, stop, target, deadline, replays=TM_REPLAYS, seed=TM_SEED, window=TM_WINDOW):
-    """timemachine.py's replay rule, chained over sessions: each bar is a past bar from the same time of day
-    (+-window slots) scaled to the current price; the stop is checked before the target in every bar (a bar
-    touching both counts as the stop). A new session starts with a past overnight gap + opening bar.
-    Stops early (>= TM_MIN_REPLAYS) at the deadline. Returns ({target, stop, neither}, replays done)."""
-    rng = random.Random(seed)
-    choice, randint, top = rng.choice, rng.randint, dt_tm.SESSION_BARS - 1
-    cnt = {"target": 0, "stop": 0, "neither": 0}
-    n = 0
-    while n < replays:
-        if n >= TM_MIN_REPLAYS and n % 100 == 0 and time.monotonic() > deadline:
-            break
-        p, out = entry, "neither"
-        for first, last, gap in segs:
-            i = first
-            if gap:
-                _, h, l, c = choice(gaps)
-                if p * l <= stop:
-                    out = "stop"; break
-                if p * h >= target:
-                    out = "target"; break
-                p *= c
-                i = 1
-            for j in range(i, last + 1):
-                _, h, l, c = choice(pool[min(top, max(1, j + randint(-window, window)))])
-                if p * l <= stop:
-                    out = "stop"; break
-                if p * h >= target:
-                    out = "target"; break
-                p *= c
-            if out != "neither":
-                break
-        cnt[out] += 1
-        n += 1
-    return cnt, n
-
-def time_machine(sym, entry, tp_pct, sl_pct, days, start_ts=None):
-    """Odds that the take-profit or the stop-loss is hit first within the max hold, from the stock's own
-    last ~60 days of 5-min bars. Capped at TM_MAX_SECONDS including the data fetch."""
-    t0 = time.monotonic()
-    start_ts = time.time() if start_ts is None else start_ts
-    sessions = dt_sessions(sym)
-    if len(sessions) < dt_tm.MIN_SESSIONS:
-        raise dt_tm.TMError(f"only {len(sessions)} full sessions of {sym} in the data, need {dt_tm.MIN_SESSIONS}")
-    pool = dt_tm.build_pool(sessions)
-    gaps = [(B[0]["o"] / A[-1]["c"], B[0]["h"] / A[-1]["c"], B[0]["l"] / A[-1]["c"], B[0]["c"] / A[-1]["c"])
-            for (_, A), (_, B) in zip(sessions, sessions[1:])]
-    segs = tm_schedule(start_ts, days)
-    if not segs:
-        raise dt_tm.TMError("no trading sessions found for the hold period")
-    cnt, n = tm_simulate(pool, gaps, segs, entry, entry * (1 - sl_pct / 100), entry * (1 + tp_pct / 100),
-                         t0 + TM_MAX_SECONDS)
-    pt, ps, pn = cnt["target"] / n, cnt["stop"] / n, cnt["neither"] / n
-    return {"p_target_first": round(pt, 4), "p_stop_first": round(ps, 4), "p_neither": round(pn, 4),
-            "edge": round(pt - ps, 4), "replays": n, "sessions": len(sessions),
-            "bars": sum(last - first + 1 for first, last, _ in segs), "secs": round(time.monotonic() - t0, 1)}
-
-def run_time_machine(sym, px, dec):
-    """Time Machine in its own small thread pool, with a hard timeout. Never raises: on failure the result
-    only carries a note (and the trade is not blocked)."""
-    try:
-        r = tm_pool.submit(time_machine, sym, px, dec["tp"], dec["sl"], dec["days"]).result(timeout=TM_MAX_SECONDS + 45)
-        r["note"] = (f"{r['replays']:,} replays x {r['bars']} bars from {r['sessions']} sessions in {r['secs']}s"
-                     + ("" if r["replays"] >= TM_REPLAYS else f" (capped by TM_MAX_SECONDS={TM_MAX_SECONDS:g})"))
-        print(f"[tm] {sym} TP +{dec['tp']:g}% SL -{dec['sl']:g}% {dec['days']}d: target first "
-              f"{r['p_target_first']:.1%}, stop first {r['p_stop_first']:.1%}, neither {r['p_neither']:.1%} "
-              f"(edge {r['edge']:+.3f}; {r['note']})")
-        return r
-    except FutureTimeout:
-        note = f"timed out after {TM_MAX_SECONDS + 45:g}s"
-    except Exception as e:
-        note = f"unavailable: {e}"
-    print(f"[tm] {sym}: {note}"[:300])
-    return {"note": note[:300]}
-
-def tm_gate_reason(dec):
-    """With TM_GATE on: why the Time Machine blocks this buy, else None. Shadow mode / no odds -> None."""
-    tm = dec.get("tm") or {}
-    if not TM_GATE or tm.get("edge") is None or tm["edge"] >= TM_MIN_EDGE:
-        return None
-    return (f"Time Machine edge {tm['edge']:+.2f} < TM_MIN_EDGE {TM_MIN_EDGE:g} (target first "
-            f"{tm['p_target_first']:.0%}, stop first {tm['p_stop_first']:.0%})")
-
-def tm_line(pt, ps, pn, edge, n, note):
-    mode = f"gate ≥ {TM_MIN_EDGE:+.2f}" if TM_GATE else "shadow"
-    if edge is None:
-        return f"🕰️ Time Machine ({mode}): {note or 'not run'}"
-    return (f"🕰️ Time Machine ({mode}, {n or 0:,} replays): target first {pt:.0%} · stop first {ps:.0%} · "
-            f"neither {pn:.0%} · edge {edge:+.2f}")
-
-def decision_extras(did):
-    """Discord lines for a decision: exit source + Time Machine odds."""
-    rows = q("SELECT exit_source, struct_tp_pct, struct_sl_pct, p_target_first, p_stop_first, p_neither, tm_edge, "
-             "tm_replays, tm_note FROM decisions WHERE id=?", (did,))
-    if not rows:
-        return ""
-    src, stp, ssl, *tm = rows[0]
-    ex = (f"📐 exits: structure-based ({EXIT_ATR_MULT:g}×ATR stop, {EXIT_TARGET_R:g}R)" if src == "structure" else
-          "📐 exits: LLM's own" + (f" (structure suggestion was +{stp:.1f}% / −{ssl:.1f}%)" if stp else ""))
-    return f"\n{ex}\n{tm_line(*tm)}"
-
-class _SecFetcher(dt_facts.Fetcher):
-    """facts.py's fetcher, but every request goes through bot.py's SEC_USER_AGENT + shared SEC rate limiter."""
-    def __init__(self):
-        super().__init__(ua=SEC_UA)
-
-    def json(self, url, name=None):
-        try:
-            r = sec_get(url, timeout=60)
-        except requests.RequestException as e:
-            raise dt_facts.FactsError(f"could not reach {url}: {e}")
-        if r.status_code == 404:
-            raise dt_facts.FactsError(f"SEC has no data at {url}")
-        if r.status_code != 200:
-            raise dt_facts.FactsError(f"HTTP {r.status_code} for {url}")
-        return r.json()
-
-def earnings_facts(sym):
-    """facts.py report: last 8 quarters of revenue / margins / net income / diluted EPS with year-on-year
-    growth, TTM, and the latest 10-Q/10-K and earnings 8-K. Cached per ticker for the day (successes only)."""
-    key = (sym, et_today().isoformat())
-    with _dt_lock:
-        if key in _facts_cache:
-            return _facts_cache[key]
-    cmap = cik_map()
-    if not cmap:
-        return "(SEC facts unavailable: the ticker -> CIK map couldn't be loaded)"
-    cik = next((c for c, t in cmap.items() if str(t).upper().replace("-", ".") == sym), None)
-    if cik is None:
-        return f"(no SEC CIK for {sym} — foreign filer or ETF?)"
-    try:
-        f, cik10 = _SecFetcher(), str(cik).zfill(10)
-        result = dt_facts.analyse(f.json(dt_facts.FACTS_URL % cik10), quarters=8)
-        filings = dt_facts.latest_filings(f.json(dt_facts.SUBMISSIONS_URL % cik10), cik10, f)
-        text = dt_facts.render(sym, result, filings).strip()[:4000]
-    except Exception as e:
-        print(f"[facts] {sym}: {e!r}"[:300])
-        return f"(SEC facts unavailable for {sym}: {e})"[:300]
-    with _dt_lock:
-        for k in [k for k in _facts_cache if k[1] != key[1]]:
-            del _facts_cache[k]
-        _facts_cache[key] = text
-    return text
-
-def decide(strategy, sym, px, ctx, snap, earnings=False):
-    """LLM trade decision plus the day-trader extras: SEC earnings facts (earnings strategies), the
-    structure-based exit suggestion next to the LLM's own levels, then — for a buy — the Time Machine
-    odds for the final TP/SL/max-hold. Returns the normalized decision with 'struct' and 'tm'."""
-    extra, struct = [], None
-    try:
-        struct = structure_exit(sym, px)
-        extra.append(f"STRUCTURE-BASED EXIT SUGGESTION ({struct['label']}; daily ATR {struct['atr']:.2f} = "
-                     f"{struct['atr'] / px * 100:.1f}% of price): stop {struct['stop']:.2f} "
-                     f"(-{struct['sl_pct']:.1f}%), target {struct['target']:.2f} (+{struct['tp_pct']:.1f}%).")
-    except Exception as e:
-        print(f"[trade] {sym}: no structure exit ({e})"[:300])
-        extra.append('STRUCTURE-BASED EXIT SUGGESTION: unavailable — use your own levels ("exit_source": "own").')
-    if earnings:
-        extra.append("SEC REPORTED NUMBERS (XBRL company facts; the newest quarter may not be in XBRL yet):\n"
-                     + earnings_facts(sym))
-    dec = ask_trade(strategy, sym, px, ctx, snap, "\n\n".join(extra))
-    dec["struct"] = struct
-    if dec["exit_source"] == "structure":
-        if struct:
-            dec["tp"] = round(clamp(struct["tp_pct"], *TP_RANGE), 2)
-            dec["sl"] = round(clamp(struct["sl_pct"], *SL_RANGE), 2)
-        else:
-            dec["exit_source"] = "own"
-    if dec["action"] == "buy":
-        dec["tm"] = run_time_machine(sym, px, dec)
-    return dec
-
 def log_decision(strategy, ticker, status, note=None, dec=None, px=None, alert_id=None, item_id=None,
                  execute_after=None):
     d = dec or {}
-    st, tm = d.get("struct") or {}, d.get("tm") or {}
     did = q_insert("INSERT INTO decisions (ts,strategy,ticker,alert_id,item_id,action,usd,take_profit_pct,"
-                   "stop_loss_pct,max_hold_days,reason,price,status,note,execute_after,exit_source,struct_tp_pct,"
-                   "struct_sl_pct,p_target_first,p_stop_first,p_neither,tm_edge,tm_replays,tm_note) "
-                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "stop_loss_pct,max_hold_days,reason,price,status,note,execute_after) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (time.time(), strategy, ticker, alert_id, item_id, d.get("action"), d.get("usd"), d.get("tp"),
-                    d.get("sl"), d.get("days"), d.get("reason"), px, status, note, execute_after,
-                    d.get("exit_source"), st.get("tp_pct"), st.get("sl_pct"), tm.get("p_target_first"),
-                    tm.get("p_stop_first"), tm.get("p_neither"), tm.get("edge"), tm.get("replays"), tm.get("note")))
+                    d.get("sl"), d.get("days"), d.get("reason"), px, status, note, execute_after))
     print(f"[trade] decision #{did} {strategy:<13} {ticker:<6} {status}: {note or d.get('reason') or ''}"[:220])
     return did
 
@@ -1318,24 +1048,18 @@ def trade_on_alert(alert_id, item_id, tic, c):
                 f"\nMARKET SESSION: {ext} extended hours — a LIMIT order at the ask + {EXT_LIMIT_BUFFER_PCT:g}%; "
                 "no bracket legs (the bot watches take-profit/stop-loss itself); liquidity is thinner" if ext else
                 "\nMARKET SESSION: closed — the order would be sent at the next regular open")
-        dec = decide(strategy, sym, px, ctx, snap, earnings=strategy == "post_earnings")
+        dec = ask_trade(strategy, sym, px, ctx, snap)
         if dec["action"] != "buy":
             log_decision(strategy, sym, "skipped", note="LLM: skip", dec=dec, px=px, **base)
             post(f"🤖 No trade on **{sym}** ({strategy}): {dec['reason']}")
             return
-        why = tm_gate_reason(dec)
-        if why:                           # TM_GATE on and the odds aren't good enough
-            did = log_decision(strategy, sym, "skipped", note=why, dec=dec, px=px, **base)
-            post(f"⏭️ Not buying **{sym}** ({strategy}): {why}\n> LLM wanted: {dec['reason']}{decision_extras(did)}")
-            return
         if is_open_now(clock) or ext:     # regular hours, or an allowed extended session: place it now
             execute_decision(log_decision(strategy, sym, "approved", dec=dec, px=px, **base))
         else:                             # off-hours: decided now, executed at the next open
-            did = log_decision(strategy, sym, "queued", dec=dec, px=px, execute_after=clock["next_open"], **base)
+            log_decision(strategy, sym, "queued", dec=dec, px=px, execute_after=clock["next_open"], **base)
             when = datetime.fromtimestamp(clock["next_open"], ET).strftime("%a %H:%M ET")
-            post(f"⏳ Queued **BUY {sym}** (~${min(dec['usd'], MAX_USD_PER_TRADE):,.0f}, {strategy}, "
-                 f"TP +{dec['tp']:g}% / SL −{dec['sl']:g}% · max {dec['days']}d) for the next open ({when}):\n"
-                 f"> {dec['reason']}{decision_extras(did)}")
+            post(f"⏳ Queued **BUY {sym}** (~${min(dec['usd'], MAX_USD_PER_TRADE):,.0f}, {strategy}) for the next "
+                 f"open ({when}):\n> {dec['reason']}")
     except Exception as e:
         print(f"[trade] {sym}: error {e!r}")
         log_decision(strategy, sym, "error", note=repr(e)[:300], **base)
@@ -1405,7 +1129,7 @@ def _buy_bracket(did, strategy, sym, usd, tp, sl, days, reason, dpx, gap_check, 
               "regular", "bracket", 0))
     finish_decision(did, "executed", f"bracket buy {qty} @ ~{px:.2f} (TP {tp_px}, SL {sl_px}), order {order.id}")
     post(f"🟢 **BUY {qty} {sym}** @ ~{px:.2f} (≈${qty * px:,.0f}) · strategy **{strategy}** · "
-         f"TP {tp_px:.2f} (+{tp:g}%) / SL {sl_px:.2f} (−{sl:g}%) · max {days}d\n> {reason}{decision_extras(did)}")
+         f"TP {tp_px:.2f} (+{tp:g}%) / SL {sl_px:.2f} (−{sl:g}%) · max {days}d\n> {reason}")
     return "executed", f"bought {qty} @ ~{px:.2f}"
 
 def _buy_extended(did, strategy, sym, usd, tp, sl, days, reason, dpx, gap_check, snap, session):
@@ -1453,7 +1177,7 @@ def _buy_extended(did, strategy, sym, usd, tp, sl, days, reason, dpx, gap_check,
                                      f"order {order.id}")
     post(f"🌙 **BUY {qty:g} {sym}** limit {limit:.2f} ({session} session, ≈${qty * limit:,.0f}) · strategy "
          f"**{strategy}** · TP +{tp:g}% / SL −{sl:g}% watched by the bot · max {days}d · cancelled if not filled "
-         f"in {EXT_FILL_TIMEOUT_MIN:g} min\n> {reason}{decision_extras(did)}")
+         f"in {EXT_FILL_TIMEOUT_MIN:g} min\n> {reason}")
     return "executed", f"{session} limit buy {qty:g} @ {limit}"
 
 def run_queued():
@@ -1816,26 +1540,18 @@ def pre_earnings_tick():
                        f"{f'${rev:,.0f}' if rev else 'unknown'}.\nRECENT EPS SURPRISES (newest first):\n"
                        + "\n".join(f"  {h}" for h in hist) +
                        "\nEarnings reactions are large in both directions: only buy with a real edge "
-                       "(e.g. a consistent beat history); max_hold_days is usually 1-3. The structure-based exit "
-                       "and the bot's odds simulation don't model the earnings gap itself.")
-                dec = decide("pre_earnings", sym, px, ctx, snap, earnings=True)
+                       "(e.g. a consistent beat history); max_hold_days is usually 1-3.")
+                dec = ask_trade("pre_earnings", sym, px, ctx, snap)
                 if dec["action"] != "buy":
                     log_decision("pre_earnings", sym, "skipped", note="LLM: skip", dec=dec, px=px)
                     mark(sym, rdate, "skipped", dec["reason"])
                     lines.append(f"• {label} — skip: {dec['reason']}")
                     continue
-                why = tm_gate_reason(dec)
-                if why:
-                    did = log_decision("pre_earnings", sym, "skipped", note=why, dec=dec, px=px)
-                    mark(sym, rdate, "skipped", why)
-                    lines.append(f"• {label} — skipped: {why}\n  ↳ LLM wanted: {dec['reason']}")
-                    continue
-                did = log_decision("pre_earnings", sym, "approved", dec=dec, px=px)
-                status, note = execute_decision(did)
+                status, note = execute_decision(log_decision("pre_earnings", sym, "approved", dec=dec, px=px))
                 mark(sym, rdate, {"executed": "bought", "blocked": "blocked", "error": "error"}.get(status, "skipped"),
                      note)
                 lines.append(f"• {label} — {'BUY, ' + note if status == 'executed' else status + ': ' + note}"
-                             f"\n  ↳ {dec['reason']}\n  ↳ {decision_extras(did).strip().splitlines()[-1]}")
+                             f"\n  ↳ {dec['reason']}")
             except Exception as e:
                 print(f"[pre-earnings] {sym}: error {e!r}")
                 mark(sym, rdate, "error", repr(e))
@@ -1894,22 +1610,17 @@ def portfolio_text():
     return "```\n" + "\n".join(lines) + "\n```\n" + "\n".join(foot)
 
 def pnl_text():
-    rows = q("SELECT t.strategy, COALESCE(t.session, 'regular'), t.pnl, t.pnl_pct, t.spy_entry, t.spy_exit, "
-             "d.tm_edge, COALESCE(d.exit_source, 'own') FROM trades t LEFT JOIN decisions d ON d.id = t.decision_id "
-             "WHERE t.status='closed' AND t.pnl IS NOT NULL")
+    rows = q("SELECT strategy, COALESCE(session, 'regular'), pnl, pnl_pct, spy_entry, spy_exit FROM trades "
+             "WHERE status='closed' AND pnl IS NOT NULL")
     open_n = q(f"SELECT COUNT(*) FROM trades WHERE status IN {OPEN_STATUSES}")[0][0]
     if not rows:
         return f"No closed paper trades yet ({open_n} open — see /portfolio)."
-    by_strat, by_session, by_edge, by_exit = {}, {}, {}, {}
-    edge_groups = ["TM edge < 0", "TM 0 to 0.1", "TM ≥ 0.1", "TM n/a"]
-    for s, ses, pnl, pct, s0, s1, edge, xsrc in rows:
+    by_strat, by_session = {}, {}
+    for s, ses, pnl, pct, s0, s1 in rows:
         r = (pnl, pct, (s1 / s0 - 1) * 100 if s0 and s1 else None)
         for g in (s, "ALL"):
             by_strat.setdefault(g, []).append(r)
         by_session.setdefault(ses, []).append(r)
-        eg = edge_groups[3 if edge is None else 0 if edge < 0 else 1 if edge < 0.1 else 2]
-        by_edge.setdefault(eg, []).append(r)
-        by_exit.setdefault(f"exit {xsrc}", []).append(r)
 
     def table(title, groups, order):
         out = [f"{title:<14}{'n':>4}{'win%':>7}{'avg%':>8}{'total $':>11}{'vs SPY':>8}"]
@@ -1924,35 +1635,11 @@ def pnl_text():
 
     lines = (table("strategy", by_strat, lambda x: (x == "ALL", x)) + [""] +
              table("entry session", by_session,
-                   lambda x: ["pre", "regular", "after", "overnight"].index(x) if x in EXT_ALL_SESSIONS + ("regular",) else 9)
-             + [""] + table("Time Machine", by_edge, edge_groups.index)
-             + [""] + table("exit levels", by_exit, lambda x: x))
+                   lambda x: ["pre", "regular", "after", "overnight"].index(x) if x in EXT_ALL_SESSIONS + ("regular",) else 9))
     return ("```\n" + "\n".join(lines) + "\n```\n"
             "Closed paper trades. avg% = average return per trade; vs SPY = average return minus SPY's move "
             "over the same holding period. entry session = when the buy was placed (are extended-hours entries "
-            "worth it?). Time Machine = trades grouped by the simulated edge (target-first minus stop-first odds) "
-            f"at decision time — does it predict results? {open_n} trade(s) still open — see /portfolio.")
-
-def decisions_text(n=15):
-    rows = q("SELECT id, ts, strategy, ticker, status, action, take_profit_pct, stop_loss_pct, max_hold_days, "
-             "exit_source, p_target_first, p_stop_first, p_neither, tm_edge, tm_note FROM decisions "
-             "ORDER BY id DESC LIMIT ?", (n,))
-    if not rows:
-        return "No trade decisions yet."
-    lines = [f"{'#':<6}{'ET time':<12}{'strategy':<14}{'sym':<7}{'status':<9} {'plan':<15}{'TM tgt/stp/nei':<16}edge"]
-    for did, ts, strat, sym, status, action, tp, sl, days, xsrc, pt, ps, pn, edge, note in rows:
-        plan = (f"+{tp:g}/-{sl:g}% {days}d{'S' if xsrc == 'structure' else 'O'}" if action == "buy" and tp else "-")
-        if edge is not None:
-            tm, e = f"{pt * 100:.0f}/{ps * 100:.0f}/{pn * 100:.0f}%", f"{edge:+.2f}"
-        else:
-            tm, e = ("n/a" if note else "-"), ""
-        lines.append(f"{'#' + str(did):<6}{datetime.fromtimestamp(ts, ET):%m-%d %H:%M} {(strat or '')[:13]:<14}"
-                     f"{(sym or '')[:6]:<7}{(status or '')[:9]:<9} {plan[:15]:<15}{tm:<16}{e}")
-    mode = f"gate: skip if edge < {TM_MIN_EDGE:g}" if TM_GATE else "shadow mode: shown, never blocks"
-    return ("```\n" + "\n".join(lines) + "\n```\n"
-            f"plan = take-profit/stop-loss, max hold, exit levels S = structure-based (ATR) or O = the LLM's own. "
-            f"TM = Time Machine odds that the target / the stop is hit first / neither within the hold; "
-            f"edge = target − stop ({mode}).")
+            f"worth it?). {open_n} trade(s) still open — see /portfolio.")
 
 # ---------------- follow-up questions ----------------
 def answer_question(item_id, question, user):
@@ -2144,10 +1831,6 @@ async def portfolio_cmd(interaction: discord.Interaction):
 async def pnl_cmd(interaction: discord.Interaction):
     await _slow_reply(interaction, pnl_text)
 
-@tree.command(name="decisions", description="Last 15 trade decisions with exit levels and Time Machine odds")
-async def decisions_cmd(interaction: discord.Interaction):
-    await _slow_reply(interaction, decisions_text)
-
 @tree.command(name="pause", description="Stop the bot from opening new paper trades (exits keep running)")
 @app_commands.default_permissions(manage_guild=True)
 async def pause_cmd(interaction: discord.Interaction):
@@ -2233,9 +1916,6 @@ async def on_ready():
                 f"ON for {sorted(EXT_SESSIONS & set(EXT_ALL_SESSIONS))} (limit ±{EXT_LIMIT_BUFFER_PCT:g}%, "
                 f"cancel after {EXT_FILL_TIMEOUT_MIN:g} min, max spread {EXT_MAX_SPREAD_PCT:g}%)"
                 if EXTENDED_HOURS_TRADING else "off (EXTENDED_HOURS_TRADING=false)"))
-            print(f"[trade] Time Machine: " + (f"GATE on (skip buys with edge < {TM_MIN_EDGE:g})" if TM_GATE
-                                               else "shadow mode (recorded + shown, never blocks)")
-                  + f", max {TM_MAX_SECONDS:g}s; structure exits {EXIT_ATR_MULT:g}x daily ATR / {EXIT_TARGET_R:g}R")
         elif TRADING_ENABLED:
             print("[trade] TRADING_ENABLED=true but Alpaca isn't configured — trading is off")
         else:
