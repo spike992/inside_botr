@@ -51,6 +51,22 @@ stop if any feature is dated at or after its event's entry.
   - the pooled net mean is above zero;
   - the median net excess is above zero.
 
+## Post-earnings drift (`drift.py`)
+`python drift.py` reuses `data/events.csv` and the cached prices. It only downloads a ticker's prices if
+its file is missing.
+- **Entry:** the close of the first trading day after the report, so after the initial reaction.
+- **Exit:** +3, +5, +10 or +20 trading days later. Returns are excess vs SPY.
+- **Groups:**
+  - EPS surprise: <0, 0–5%, 5–15%, >15%.
+  - First-day excess reaction: <−5%, −5–0%, 0–5%, >5%.
+  - Surprise >5% AND reaction >3%.
+- **Reported per group:** n, hit rate, median and mean net of 0.3%, and how many quarters it beat
+  buy-every-event.
+- **Volatility control:** each event is compared with the other events in the same quarter and the same
+  decile of 20-day volatility at entry (this window includes the reaction day). Pre-event volatility is
+  shown as a second check.
+- **Output:** `data/drift_results.csv`.
+
 ## Caveats
 - **Survivorship bias.** The universe is today's index members. Companies that dropped out are missing.
 - **Sector** is the current classification.
