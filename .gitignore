@@ -2,4 +2,3 @@
 __pycache__/
 .claude/settings.local.json
 research/earnings_model/data/
-research/event_studies/data/
