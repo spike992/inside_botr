@@ -6,3 +6,4 @@ yfinance
 python-dotenv
 tzdata
 alpaca-py
+langdetect        # optional: skips non-English duplicate headlines

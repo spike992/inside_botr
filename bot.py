@@ -4,6 +4,8 @@ Discord stock-news LONG-TERM investing research bot.
 - News sources (switch with FEEDS_ENABLED): Alpaca/Benzinga real-time WebSocket (push),
   SEC 8-K filings (own fast loop, EDGAR_POLL_SECONDS), PR Newswire + GlobeNewswire RSS (POLL_SECONDS)
 - The same story from several sources is processed once: the first source to deliver it wins
+- Pre-filter (no LLM call): law-firm / class-action spam, routine notices (PREFILTER_PATTERNS) and
+  non-English duplicates; counts per day in the stats table (/stats, daily log line)
 - Step 1 (LLM): classify every item (relevant? ticker? direction? confidence?)
 - Step 2 (LLM): for bullish items (direction "up", confidence >= LT_MIN_CONF) of companies with
   market cap >= MIN_MARKET_CAP_USD and price >= MIN_PRICE, assume the short-term reaction is already
@@ -20,7 +22,7 @@ Discord stock-news LONG-TERM investing research bot.
 - Paper-portfolio messages (buys, fills, sells with P&L, weekly summary, order errors) go to
   DISCORD_TRADES_CHANNEL_ID (fallback: DISCORD_LT_CHANNEL_ID, then the alerts channel)
 - Slash commands: /report [days] (alias /ltreport), /recent [days] [only_posted], /watchlist,
-  /thesis <ticker>, /portfolio, /latency, /pause, /resume. theses / lt_checks / lt_trades / lt_equity
+  /thesis <ticker>, /portfolio, /stats [days], /latency, /pause, /resume. theses / lt_checks / lt_trades / lt_equity
   are never pruned, so reports cover any period
 
 Old day-trading tables (alerts, checks, decisions, trades, earnings) are kept untouched in the DB.
@@ -83,10 +85,40 @@ def _compile_patterns(spec):
         try:
             out.append(re.compile(p, re.I))
         except re.error as e:
-            print(f"ALPACA_SKIP_PATTERNS: bad regex {p!r} ({e}), matching it as plain text")
+            print(f"bad regex {p!r} in *_PATTERNS ({e}), matching it as plain text")
             out.append(re.compile(re.escape(p), re.I))
     return out
 ALPACA_SKIP = _compile_patterns(os.getenv("ALPACA_SKIP_PATTERNS") or DEFAULT_ALPACA_SKIP)
+# Headlines skipped before the LLM for EVERY source. PREFILTER_PATTERNS (comma-separated, case-insensitive
+# regexes) replaces these defaults; the log/stats reason is then the pattern itself.
+DEFAULT_PREFILTER = [
+    # law-firm / class-action spam
+    ("law-firm", r"\bRosen\b(,? A (Leading|Top|Globally|Trusted)\b| Law)"),
+    ("law-firm", r"\b(Pomerantz|Faruqi|Robbins|Kessler Topaz|Hagens Berman|Halper Sadeh|Berger Montague|"
+                 r"Bragar|Levi & Korsinsky|DJS Law|Glancy|Bernstein Liebhard)\b"),
+    ("law-firm", r"Investors Have Opportunity to Lead"), ("law-firm", r"Class Action"),
+    ("law-firm", r"Securities Fraud"), ("law-firm", r"Investor Deadline"),
+    ("law-firm", r"Investors with Substantial Losses"), ("law-firm", r"Investigat(es|ion)\b.*\bon behalf"),
+    # routine notices
+    ("routine", r"\bto Present at\b"), ("routine", r"\bto Participate in\b"),
+    # "Conference Call" notices, but not results headlines that also mention the call
+    ("routine", r"^(?!.*\b(reports|reported|posts|delivers|announces .*results)\b).*Conference Call"),
+    ("routine", r"Earnings Release Date"), ("routine", r"\bto Report\b.*\bResults on\b"),
+    ("routine", r"Notification of Sources of Distribution"), ("routine", r"Declares Monthly Distribution"),
+    ("routine", r"Annual General Meeting"), ("routine", r"\bResults of\b.*\bMeeting\b"),
+]
+PREFILTER = ([(p.pattern, p) for p in _compile_patterns(os.getenv("PREFILTER_PATTERNS"))]
+             if os.getenv("PREFILTER_PATTERNS") else [(lab, re.compile(p, re.I)) for lab, p in DEFAULT_PREFILTER])
+try:                                              # optional: pip install langdetect (catches Latin-script
+    from langdetect import DetectorFactory, detect_langs   # Spanish/French/... duplicates of English stories)
+    DetectorFactory.seed = 0
+    HAVE_LANGDETECT = True
+except ImportError:
+    HAVE_LANGDETECT = False
+# rough LLM cost estimate for /stats: USD per 1M input / output tokens of MODEL (0 = not set -> tokens only)
+LLM_COST_IN_PER_M = float(os.getenv("LLM_COST_IN_PER_M", "0"))
+LLM_COST_OUT_PER_M = float(os.getenv("LLM_COST_OUT_PER_M", "0"))
+YF_CACHE_SEC = 600                                # yfinance quote/info cache per ticker
 WORKERS = int(os.getenv("WORKERS", "6"))          # items analysed in parallel
 SEC_MIN_INTERVAL = 0.125                          # <= 8 req/s to sec.gov (fair-access limit is 10)
 BENCH = "SPY"
@@ -240,6 +272,8 @@ with lock:
     -- one row per ET day: portfolio value and SPY (for "value vs buy & hold SPY" over any period)
     CREATE TABLE IF NOT EXISTS lt_equity (day TEXT PRIMARY KEY, ts REAL, value REAL, spy REAL);
     -- theses, lt_checks, lt_trades and lt_equity are never deleted or pruned (full history for /report)
+    -- daily counters (ET day): seen, duplicate, prefilter:<reason>, llm_calls:<purpose>, tokens_in, tokens_out
+    CREATE TABLE IF NOT EXISTS stats (day TEXT, key TEXT, n REAL, PRIMARY KEY (day, key));
     """)
     # migrate older databases
     # alerts.session: regular | pre | post | closed;  base_ts: time % tracking starts;  p_prev: last price at alert
@@ -287,16 +321,54 @@ def strip_html(s):
     s = re.sub(r"<(script|style).*?</\1>", " ", s or "", flags=re.S | re.I)
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
 
-def price(sym):
+def _num(x):
     try:
-        p = yf.Ticker(sym).fast_info["last_price"]
-        return float(p) if p else None
-    except Exception:
+        v = float(x)
+        return v if v == v and v != 0 else None        # NaN / 0 -> None
+    except (TypeError, ValueError):
         return None
 
+_yf_cache, _yf_lock = {}, threading.Lock()
+def _yf_cached(kind, sym, fetch):
+    """Per-ticker yfinance cache (YF_CACHE_SEC). Failures aren't cached."""
+    key = (kind, sym)
+    with _yf_lock:
+        hit = _yf_cache.get(key)
+        if hit and time.time() - hit[0] < YF_CACHE_SEC:
+            return hit[1]
+    val = fetch()
+    if val:
+        with _yf_lock:
+            _yf_cache[key] = (time.time(), val)
+    return val
+
+def yf_info(sym):
+    """yfinance Ticker.info (quote + fundamentals), cached; {} on failure."""
+    def fetch():
+        try:
+            return yf.Ticker(sym).info or {}
+        except Exception as e:
+            print(f"yfinance info {sym} failed: {e!r}")
+            return {}
+    return _yf_cached("info", sym, fetch)
+
+def price(sym):
+    """Last price from yfinance Ticker.info (regularMarketPrice), else the last close from history();
+    cached per ticker for YF_CACHE_SEC. None if unavailable."""
+    def fetch():
+        info = yf_info(sym)
+        p = _num(info.get("regularMarketPrice")) or _num(info.get("currentPrice"))
+        if p:
+            return p
+        try:
+            h = yf.Ticker(sym).history(period="5d", auto_adjust=False)
+            return _num(h["Close"].dropna().iloc[-1]) if h is not None and not h.empty else None
+        except Exception:
+            return None
+    return _yf_cached("price", sym, fetch)
+
 _sec_lock, _sec_next = threading.Lock(), 0.0
-def sec_get(url, timeout=20):
-    """GET from sec.gov, rate-limited across all threads, always with the SEC User-Agent."""
+def _sec_request(url, timeout):
     global _sec_next
     with _sec_lock:
         wait = _sec_next - time.monotonic()
@@ -304,6 +376,46 @@ def sec_get(url, timeout=20):
             time.sleep(wait)
         _sec_next = time.monotonic() + SEC_MIN_INTERVAL
     return requests.get(url, headers=SEC_HEADERS, timeout=timeout)
+
+def sec_get(url, timeout=20):
+    """GET from sec.gov, rate-limited across all threads, always with the SEC User-Agent.
+    A read timeout is retried once after 5 s with a 30 s timeout before the error is raised."""
+    try:
+        return _sec_request(url, timeout)
+    except requests.exceptions.ReadTimeout:
+        time.sleep(5)
+        return _sec_request(url, max(timeout, 30))
+
+# ---------------- daily stats (stats table, ET day) ----------------
+def bump(key, n=1):
+    day = datetime.fromtimestamp(time.time(), ET).date().isoformat()
+    try:
+        q("INSERT INTO stats VALUES (?,?,?) ON CONFLICT(day, key) DO UPDATE SET n = n + excluded.n",
+          (day, key, n), commit=True)
+    except sqlite3.Error as e:
+        print(f"stats error: {e!r}")
+
+# ---------------- pre-filter (no LLM call for these) ----------------
+_NON_LATIN = re.compile(r"[^\u0000-\u024F\u1E00-\u1EFF]")      # outside Latin / Latin Extended
+
+def prefilter_reason(src, title):
+    """Why a headline is skipped before the LLM, or None. Patterns first, then non-English."""
+    for label, p in PREFILTER:
+        if p.search(title):
+            return label
+    if src == "edgar_8k":                 # EDGAR titles are company names: no language check
+        return None
+    letters = [ch for ch in title if ch.isalpha()]
+    if len(letters) >= 5 and sum(bool(_NON_LATIN.match(ch)) for ch in letters) / len(letters) > 0.5:
+        return "non-english"
+    if HAVE_LANGDETECT and len(title) >= 30 and len(title.split()) >= 5:
+        try:
+            best = detect_langs(title)[0]
+            if best.lang != "en" and best.prob >= 0.95:
+                return "non-english"
+        except Exception:
+            pass                          # langdetect raises on text without features
+    return None
 
 def parse_iso(s):
     """'2026-12-09T14:30:05Z' (or with fractional seconds / offset) -> UTC epoch, or None."""
@@ -468,9 +580,14 @@ def next_open(ts):
     later = [o for o, _ in (cal or {}).values() if o > ts]
     return min(later) if later else _fallback_next_open(ts)
 
-def chat(messages, max_tokens):
+def chat(messages, max_tokens, purpose="other"):
     kw = {} if REASONING == "off" else {"reasoning_effort": REASONING}
+    bump(f"llm_calls:{purpose}")
     r = llm.chat.completions.create(model=MODEL, messages=messages, max_completion_tokens=max_tokens, **kw)
+    u = getattr(r, "usage", None)
+    if u is not None:
+        bump("tokens_in", getattr(u, "prompt_tokens", 0) or 0)
+        bump("tokens_out", getattr(u, "completion_tokens", 0) or 0)
     return r.choices[0].message.content or ""
 
 def extract_json(s, keys=("direction", "relevant")):
@@ -488,7 +605,8 @@ def extract_json(s, keys=("direction", "relevant")):
     return None
 
 def classify(text):
-    out = chat([{"role": "system", "content": PROMPT}, {"role": "user", "content": text[:6000]}], 8192)
+    out = chat([{"role": "system", "content": PROMPT}, {"role": "user", "content": text[:6000]}], 8192,
+               purpose="classify")
     return extract_json(out)
 
 _cik_map, _cik_tried = None, 0.0
@@ -537,6 +655,8 @@ def feed_items(src):
             continue
         if first:                         # first successful fetch: only mark the backlog as seen
             mark_seen(key); continue
+        if key not in inflight and key not in fails:
+            bump("seen")                  # counted once (not again for retries of a failed item)
         title, summary, link = e.get("title", ""), strip_html(e.get("summary", "")), e.get("link", "")
         pp = e.get("published_parsed") or e.get("updated_parsed")     # struct_time in UTC
         pub_ts = calendar.timegm(pp) if pp else None
@@ -658,6 +778,15 @@ def dispatch(loop, key, src, title, summary, link, hint, pub_ts, push=False):
             inflight.discard(key)
         raise
     if not first:
+        bump("duplicate")
+        mark_seen(key)
+        with inflight_lock:
+            inflight.discard(key)
+        return None
+    why = prefilter_reason(src, title)
+    if why:
+        bump(f"prefilter:{why}")
+        print(f"prefilter skip {why}  {src}: {title[:70]}")
         mark_seen(key)
         with inflight_lock:
             inflight.discard(key)
@@ -677,7 +806,7 @@ def poll_feeds(loop, sources, label):
                 futs.append(f)
     wait(futs)                            # so the next poll can't pick up in-flight items
     if futs:
-        print(f"-- [{label}] checked {len(futs)} new item(s) with Ergo, cycle took {time.monotonic() - t0:.1f}s")
+        print(f"-- [{label}] checked {len(futs)} new item(s) with {MODEL}, cycle took {time.monotonic() - t0:.1f}s")
 
 _last_prune = 0.0
 def track():
@@ -688,7 +817,8 @@ def track():
         cutoff = _last_prune - 8 * 86400
         q("DELETE FROM arrivals WHERE arrival_ts < ?", (cutoff,), commit=True)
         q("DELETE FROM headlines WHERE first_ts < ?", (cutoff,), commit=True)
-    lt_track()
+    log_daily_stats()
+    return lt_track()
 
 def on_alpaca_news(loop, m):
     """Called on the event loop for each Alpaca news message (T == "n")."""
@@ -699,11 +829,16 @@ def on_alpaca_news(loop, m):
     if is_seen(key):                      # Alpaca re-sends a story when it's updated
         return
     syms = [str(s).upper() for s in (m.get("symbols") or [])]
+    bump("seen")
     # cheap pre-filter (like the RSS exchange-tag check): no LLM call for these
-    skip = "no symbols" if not syms else next((f"/{p.pattern}/" for p in ALPACA_SKIP if p.search(title)), None)
-    if skip:
+    if not syms:
+        why = "no-symbols"
+    else:
+        why = next((f"alpaca /{p.pattern}/" for p in ALPACA_SKIP if p.search(title)), None)
+    if why:
         mark_seen(key)                    # also ignores later updates of the same story
-        print(f"prefilter skip  alpaca  {skip}: {title[:70]}")
+        bump("prefilter:" + ("no-symbols" if why == "no-symbols" else "alpaca-recap"))
+        print(f"prefilter skip {why}  alpaca_benzinga: {title[:70]}")
         return
     body =" ".join(x for x in (m.get("summary") or "", strip_html(m.get("content") or "")) if x)
     summary = (f"SYMBOLS: {', '.join(syms[:10]) or 'none'}\n"
@@ -887,19 +1022,12 @@ def one_year_return(sym):
 
 def fundamentals(tic):
     """Snapshot from yfinance; missing fields are None."""
-    t = yf.Ticker(tic)
-    try:
-        info = t.info or {}
-    except Exception as e:
-        print(f"[lt] yfinance info {tic} failed: {e!r}")
-        info = {}
-    mcap = fnum(info.get("marketCap"))
-    if not mcap:
-        try:
-            mcap = fnum(t.fast_info["market_cap"])
-        except Exception:
-            mcap = None
+    info = yf_info(tic)
     g = lambda k: fnum(info.get(k))
+    mcap = g("marketCap")
+    if not mcap:                          # e.g. some ADRs: shares outstanding x price
+        shares, px = g("sharesOutstanding"), price(tic)
+        mcap = shares * px if shares and px else None
     r1, spy1 = one_year_return(tic), one_year_return(BENCH)
     return {"name": info.get("longName") or info.get("shortName"), "sector": info.get("sector"),
             "industry": info.get("industry"), "market_cap": mcap, "revenue_ttm": g("totalRevenue"),
@@ -986,7 +1114,7 @@ def long_term(item_id, tic, title, link, text, c, event, conf, pub_ts, src):
     for k in range(2):
         try:
             d = extract_json(chat([{"role": "system", "content": LT_PROMPT}, {"role": "user", "content": user}],
-                                  8192), keys=("long_term_view",))
+                                  8192, purpose="long_term"), keys=("long_term_view",))
         except Exception as e:
             print(f"LT    {tic:<6} LLM error: {e!r}")
         if d:
@@ -1480,6 +1608,81 @@ def recent_text(days=30, only_posted=True, limit=25):
             "```\n" + "\n".join(lines) + "\n```\n"
             f"Columns 1w..12m = return vs {BENCH} at that horizon (\"-\" = not reached yet). dur = durable.")
 
+def collect_stats(first_day, last_day):
+    """Counters for ET days first_day..last_day (date objects), from the stats table and the DB."""
+    c = {}
+    for key, n in q("SELECT key, SUM(n) FROM stats WHERE day >= ? AND day <= ? GROUP BY key",
+                    (first_day.isoformat(), last_day.isoformat())):
+        c[key] = n or 0
+    t0 = datetime.combine(first_day, dtime(0, 0), ET).timestamp()
+    t1 = datetime.combine(last_day + timedelta(days=1), dtime(0, 0), ET).timestamp()
+    views = dict(q("SELECT view, COUNT(*) FROM theses WHERE ts >= ? AND ts < ? GROUP BY view", (t0, t1)))
+    return {
+        "seen": int(c.get("seen", 0)), "duplicate": int(c.get("duplicate", 0)),
+        "prefilter": {k.split(":", 1)[1]: int(v) for k, v in c.items() if k.startswith("prefilter:")},
+        "llm": {k.split(":", 1)[1]: int(v) for k, v in c.items() if k.startswith("llm_calls:")},
+        "tokens_in": int(c.get("tokens_in", 0)), "tokens_out": int(c.get("tokens_out", 0)),
+        "theses": {v: views.get(v, 0) for v in ("positive", "neutral", "negative")},
+        "posted": q("SELECT COUNT(*) FROM items WHERE posted_ts >= ? AND posted_ts < ?", (t0, t1))[0][0],
+        "posted_theses": q("SELECT COUNT(*) FROM theses WHERE posted=1 AND ts >= ? AND ts < ?", (t0, t1))[0][0],
+        "bought": q("SELECT COUNT(*) FROM lt_trades WHERE submitted_ts >= ? AND submitted_ts < ? "
+                    "AND status != 'cancelled'", (t0, t1))[0][0]}
+
+def _cost(s):
+    if not (LLM_COST_IN_PER_M or LLM_COST_OUT_PER_M):
+        return None
+    return s["tokens_in"] / 1e6 * LLM_COST_IN_PER_M + s["tokens_out"] / 1e6 * LLM_COST_OUT_PER_M
+
+def stats_line(day):
+    s = collect_stats(day, day)
+    pf = ", ".join(f"{k} {v}" for k, v in sorted(s["prefilter"].items(), key=lambda x: -x[1])) or "none"
+    llm = ", ".join(f"{k} {v}" for k, v in sorted(s["llm"].items()))
+    cost = _cost(s)
+    return (f"stats {day}: seen {s['seen']}, duplicates {s['duplicate']}, prefiltered "
+            f"{sum(s['prefilter'].values())} ({pf}), LLM calls {sum(s['llm'].values())} ({llm or 'none'}), "
+            f"tokens {s['tokens_in']:,} in / {s['tokens_out']:,} out"
+            + (f" ≈ ${cost:,.2f}" if cost is not None else "") +
+            f", theses {sum(s['theses'].values())} ({s['theses']['positive']} positive / {s['theses']['neutral']} "
+            f"neutral / {s['theses']['negative']} negative), posted {s['posted']} ({s['posted_theses']} theses), "
+            f"bought {s['bought']}")
+
+_stats_day = None
+def log_daily_stats():
+    """One stats line in the log for the previous ET day, when the day changes."""
+    global _stats_day
+    today = et_today()
+    if _stats_day is not None and today != _stats_day:
+        try:
+            print(stats_line(_stats_day))
+        except Exception as e:
+            print(f"stats error: {e!r}")
+    _stats_day = today
+
+def stats_text(days=1):
+    last = et_today()
+    first = last - timedelta(days=days - 1)
+    s = collect_stats(first, last)
+    period = f"today ({last})" if days == 1 else f"last {days} days ({first} .. {last})"
+    pf_n = sum(s["prefilter"].values())
+    llm_n = sum(s["llm"].values())
+    cost = _cost(s)
+    lines = [f"**Stats — {period}**",
+             f"Items seen: **{s['seen']:,}** · duplicates (same story, other source): {s['duplicate']:,}",
+             f"Prefiltered (no LLM call): **{pf_n:,}**"
+             + "".join(f"\n  • {k}: {v:,}" for k, v in sorted(s["prefilter"].items(), key=lambda x: -x[1])),
+             f"LLM calls: **{llm_n:,}**" + (" (" + ", ".join(f"{k} {v:,}" for k, v in sorted(s["llm"].items())) + ")"
+                                            if s["llm"] else ""),
+             f"Tokens: {s['tokens_in']:,} in / {s['tokens_out']:,} out · estimated cost: "
+             + (f"**${cost:,.2f}**" if cost is not None else
+                f"n/a (set LLM_COST_IN_PER_M / LLM_COST_OUT_PER_M for {MODEL})"),
+             f"Theses: **{sum(s['theses'].values())}** ({s['theses']['positive']} positive / "
+             f"{s['theses']['neutral']} neutral / {s['theses']['negative']} negative)",
+             f"Posted to Discord: {s['posted']:,} item(s), {s['posted_theses']} of them long-term theses · "
+             f"paper buys: {s['bought']}"]
+    if s["seen"]:
+        lines.append(f"LLM classify calls per item seen: {s['llm'].get('classify', 0) / s['seen']:.2f}")
+    return "\n".join(lines)
+
 def watchlist_text(n=15):
     tics = [r[0] for r in q("SELECT DISTINCT ticker FROM theses WHERE ts > ?", (time.time() - 365 * 86400,))]
     if not tics:
@@ -1544,7 +1747,7 @@ def answer_question(item_id, question, user):
                              (item_id,))):
         msgs += [{"role": "user", "content": qq}, {"role": "assistant", "content": aa}]
     msgs.append({"role": "user", "content": question})
-    ans = chat(msgs, 4096).strip()
+    ans = chat(msgs, 4096, purpose="ask_ai").strip()
     if ans:
         q("INSERT INTO qa VALUES (?,?,?,?,?)", (item_id, time.time(), user, question, ans), commit=True)
     return ans
@@ -1685,6 +1888,11 @@ async def recent_cmd(interaction: discord.Interaction, days: app_commands.Range[
                      only_posted: bool = True):
     await _slow_reply(interaction, recent_text, days, only_posted)
 
+@tree.command(name="stats", description="Items seen, prefiltered, LLM calls and cost, theses, posts, buys")
+@app_commands.describe(days="Today only (1, default) or the last N days")
+async def stats_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 1):
+    await _slow_reply(interaction, stats_text, days)
+
 @tree.command(name="portfolio", description="Long-term paper portfolio vs buy & hold SPY")
 async def portfolio_cmd(interaction: discord.Interaction):
     await _slow_reply(interaction, portfolio_text)
@@ -1748,7 +1956,7 @@ async def tracker():
         posts = await asyncio.to_thread(track)
     except Exception as e:
         print("tracking error:", e); return
-    await send_posts(posts)               # horizon follow-ups for posted theses
+    await send_posts(posts or [])         # horizon follow-ups for posted theses
 
 @tasks.loop(seconds=TRADE_LOOP_SEC)
 async def trader():
@@ -1780,6 +1988,9 @@ async def on_ready():
             print("[lt] LT_TRADING_ENABLED=true but Alpaca isn't configured — paper portfolio is off")
         else:
             print("[lt] paper portfolio off (LT_TRADING_ENABLED=false)")
+        print(f"prefilter: {len(PREFILTER)} pattern(s) "
+              f"({'PREFILTER_PATTERNS' if os.getenv('PREFILTER_PATTERNS') else 'defaults'}), non-English check "
+              f"{'with langdetect' if HAVE_LANGDETECT else 'non-Latin script only (pip install langdetect for more)'}")
         old = q("SELECT COUNT(*) FROM trades WHERE status IN ('pending','open','closing')")[0][0]
         if old:
             print(f"NOTE: {old} day-trading position(s) from the old mode are still open in the DB. Their Alpaca "

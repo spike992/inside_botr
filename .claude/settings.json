@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(grep -n -A1 'd = extract_json\\(chat\\(\\\\[{\"role\": \"system\", \"content\": LT_PROMPT}' bot.py)",
+      "Bash(python C:/Users/gaspe/AppData/Local/Temp/claude/86efa327a32dd6b3/d622fa31-f10a-44d7-93fa-fe37c4aa3a82/scratchpad/patch_pref.py)",
+      "Bash(python C:/Users/gaspe/AppData/Local/Temp/claude/86efa327a32dd6b3/d622fa31-f10a-44d7-93fa-fe37c4aa3a82/scratchpad/patch_misc.py)",
+      "Bash(python -m py_compile bot.py)",
+      "Bash(git checkout *)",
+      "Bash(PYTHONPATH=__TRACKED_VAR__/lint python -m pyflakes bot.py)"
+    ]
+  }
+}
